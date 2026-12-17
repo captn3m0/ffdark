@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+  body { font: 13px system-ui, sans-serif; margin: 0; padding: 12px 14px; min-width: 240px; }
+  h1 { font-size: 14px; margin: 0 0 10px; }
+  label { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  select, input[type=range] { flex: 1; }
+  .host { color: GrayText; font-size: 12px; margin-bottom: 6px; word-break: break-all; }
+  output { min-width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<h1>ffdark</h1>
+<label><input type="checkbox" id="enabled"> Enabled</label>
+<div class="host" id="host"></div>
+<label><input type="checkbox" id="site"> Adapt this site</label>
+<label>When <select id="mode"><option value="system">system is dark</option><option value="always">always</option></select></label>
+<label>Strength <input type="range" id="strength" min="0.5" max="1" step="0.01"><output id="strengthOut"></output></label>
+<label>White point <input type="range" id="whitePoint" min="0" max="0.3" step="0.01"><output id="whitePointOut"></output></label>
+<label><input type="checkbox" id="adjustImages"> Adapt logos and icons</label>
+<label><input type="checkbox" id="adjustTextLegibility"> Fix text contrast</label>
+<script src="popup.js"></script>
+</body>
+</html>

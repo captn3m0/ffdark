@@ -1,0 +1,30 @@
+{
+  "manifest_version": 2,
+  "name": "ffdark",
+  "version": "0.1.0",
+  "description": "Adapts light websites to dark: a port of Safari's Adaptive Dark Mode.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ffdark@extension",
+      "strict_min_version": "128.0",
+      "data_collection_permissions": { "required": ["none"] }
+    }
+  },
+  "icons": { "48": "icons/icon.svg", "96": "icons/icon.svg" },
+  "permissions": ["storage", "tabs", "<all_urls>"],
+  "background": { "scripts": ["src/background.js"] },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["src/color.js", "src/classify.js", "src/detect.js", "src/policy.js", "src/images.js", "src/content.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "match_about_blank": true
+    }
+  ],
+  "browser_action": {
+    "default_title": "ffdark",
+    "default_icon": "icons/icon.svg",
+    "default_popup": "popup/popup.html"
+  }
+}

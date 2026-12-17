@@ -1,0 +1,587 @@
+(function (root) {
+  "use strict";
+
+  const SVGNS = "http://www.w3.org/2000/svg";
+  const colorRe = (flags) => new RegExp(root.ADMColor.COLOR_SRC, flags);
+  const T_LUM = 0.375;
+  const DEPTH_CUE = 0.22;
+  const SURFACE_STEP = 0.06;
+  const SURFACE_MAX = 0.28;
+
+  // Element quirks table recovered from WebCore's axCustomColorModeElementQuirks (P = preserve, F = force).
+  const QUIRKS = [
+    ["P", "", "", "shopify-google-pay-button"],
+    ["P", "amazon.*", "", "div[data-actor-behavior-id='return-code-details-actor-behavior'], div.return-label-main-view"],
+    ["F", "caterpillar.com", "", ".logo img"],
+    ["P", "deere.*", "", "img[alt='John Deere logo']"],
+    ["P", "etrade.com", "", "div.enav-nav-body"],
+    ["F", "etrade.com", "", "#UDPETLogo img"],
+    ["P", "ford.*", "", "nav.header__navbar"],
+    ["F", "gillette.com", "", "[data-action-detail='header : logo'] img"],
+    ["P", "heineken.com", "", "header.header3-br2"],
+    ["P", "hermes.com", "", "header.header-container"],
+    ["P", "lego.com", "", "[data-test='header-logo']"],
+    ["P", "mcdonalds.com", "", "nav .cmp-image__image"],
+    ["P", "nivea.*", "", "[title='logo'] *, [alt='NIVEA logo']"],
+    ["P", "nivea-afrique.com", "", "[title='logo'] *, [alt='NIVEA logo']"],
+    ["P", "nivea-ir.com", "", "[title='logo'] *, [alt='NIVEA logo']"],
+    ["P", "nivea-me.com", "", "[title='logo'] *, [alt='NIVEA logo']"],
+    ["P", "niveausa.com", "", "[title='logo'] *, [alt='NIVEA logo']"],
+    ["P", "samsung.com", "/", "div.nv00-gnb-v4__wrap"],
+    ["P", "samsung.com", "/us/", "div.nv00-gnb-v4__wrap"],
+    ["P", "ups.com", "", ".icon-logo img"],
+    ["F", "wikipedia.org", "", "img.mw-logo-wordmark"],
+  ];
+
+  function domainMatches(domain, host) {
+    if (!domain) return true;
+    const h = host.toLowerCase();
+    if (domain.endsWith(".*")) {
+      const labels = h.split(".");
+      const name = domain.slice(0, -2);
+      const i = labels.lastIndexOf(name);
+      if (i < 0) return false;
+      const suffix = labels.slice(i + 1);
+      return suffix.length >= 1 && suffix.length <= 2 && suffix.every((l) => l.length <= 3 || suffix.length === 1);
+    }
+    return h === domain || h.endsWith("." + domain);
+  }
+
+  function quirkSelectors(loc, userQuirks) {
+    const force = [];
+    const preserve = [];
+    for (const [kind, domain, path, selector] of QUIRKS) {
+      if (!domainMatches(domain, loc.hostname)) continue;
+      if (path && path !== loc.pathname) continue;
+      (kind === "F" ? force : preserve).push(selector);
+    }
+    const user = userQuirks && userQuirks[loc.hostname];
+    if (user && user.force) force.push(user.force);
+    if (user && user.preserve) preserve.push(user.preserve);
+    const safe = (list) => list.filter((sel) => {
+      try {
+        document.createDocumentFragment().querySelector(sel);
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }).join(", ");
+    return { force: safe(force), preserve: safe(preserve) };
+  }
+
+  const matches = (el, sel) => {
+    if (!sel) return false;
+    try {
+      return el.matches(sel);
+    } catch (e) {
+      return false;
+    }
+  };
+
+  function splitTop(value) {
+    const out = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < value.length; i++) {
+      const ch = value[i];
+      if (ch === "(") depth++;
+      else if (ch === ")") depth--;
+      else if (ch === "," && !depth) out.push(value.slice(start, i).trim()), (start = i + 1);
+    }
+    out.push(value.slice(start).trim());
+    return out.filter(Boolean);
+  }
+
+  function layers(cs) {
+    if (!cs.backgroundImage || cs.backgroundImage === "none") return [];
+    const images = splitTop(cs.backgroundImage);
+    const sizes = splitTop(cs.backgroundSize || "auto");
+    const repeats = splitTop(cs.backgroundRepeat || "repeat");
+    return images.map((img, i) => {
+      const rep = (repeats[i % repeats.length] || "repeat").split(/\s+/);
+      const rx = rep[0] === "repeat-x" ? "repeat" : rep[0] === "repeat-y" ? "no-repeat" : rep[0];
+      const ry = rep[0] === "repeat-x" ? "no-repeat" : rep[0] === "repeat-y" ? "repeat" : rep[1] || rep[0];
+      const url = /^url\(/.test(img) ? img.replace(/^url\(\s*["']?|["']?\s*\)$/g, "") : null;
+      return { image: img, url, gradient: !url && /gradient\(/.test(img), size: sizes[i % sizes.length] || "auto", rx, ry };
+    }).filter((l) => l.url || l.gradient);
+  }
+
+  // With CSS defaults (repeat, auto) any raster background counts as filling its box.
+  function fillsBox(layer, isGradient) {
+    const repeating = (r) => r === "repeat" || r === "round";
+    if (layer.size === "cover") return true;
+    if (layer.size === "contain") return repeating(layer.rx) && repeating(layer.ry);
+    const parts = layer.size.split(/\s+/);
+    const axis = (v, r) => repeating(r) || (/%$/.test(v) && parseFloat(v) >= 100) || (v === "auto" && isGradient);
+    return axis(parts[0], layer.rx) && axis(parts[1] || "auto", layer.ry);
+  }
+
+  const isSvgUrl = (url) => /^data:image\/svg/i.test(url) || /\.svgz?([?#]|$)/i.test(url);
+
+  function rasterFillsBox(ls) {
+    return ls.some((l) => l.url && !isSvgUrl(l.url) && (l.size === "contain" || fillsBox(l, false)));
+  }
+
+  function gradientStops(layer, C) {
+    return (layer.image.match(colorRe("g")) || []).map(C.parse).filter(Boolean);
+  }
+
+  function gradientMean(ls, C) {
+    const layer = ls.find((l) => l.gradient && fillsBox(l, true));
+    if (!layer) return null;
+    const stops = gradientStops(layer, C);
+    if (!stops.length) return null;
+    return stops.reduce((s, c) => s + C.luminance(c), 0) / stops.length;
+  }
+
+  function shadowParts(value) {
+    if (!value || value === "none") return [];
+    return splitTop(value).map((part) => {
+      const color = (part.match(colorRe("")) || [null])[0];
+      const lengths = part.replace(colorRe(""), "").match(/-?[\d.]+px/g) || [];
+      return { part, color, inset: /\binset\b/.test(part), lengths: lengths.map(parseFloat) };
+    });
+  }
+
+  // A non-inset dark shadow (luminance <= 0.22) marks a raised surface.
+  function hasElevationSignal(cs, C) {
+    for (const s of shadowParts(cs.boxShadow)) {
+      if (s.inset || !s.color) continue;
+      const [x = 0, y = 0, blur = 0] = s.lengths;
+      if ((x || y || blur) && C.luminance(C.parse(s.color)) <= DEPTH_CUE) return true;
+    }
+    const drop = /drop-shadow\(([^()]*(\([^()]*\))?[^()]*)\)/.exec(cs.filter || "");
+    if (drop) {
+      const c = C.parse((drop[1].match(colorRe("")) || [""])[0]);
+      if (c && C.luminance(c) <= DEPTH_CUE) return true;
+    }
+    return false;
+  }
+
+  const FORM_TAGS = new Set(["INPUT", "BUTTON", "SELECT", "TEXTAREA"]);
+  const positioned = (cs) => /^(absolute|fixed|sticky)$/.test(cs.position);
+
+  function colorfulSvg(svg, C) {
+    const seen = new Set();
+    for (const node of [svg, ...svg.querySelectorAll("*")]) {
+      const cs = getComputedStyle(node);
+      for (const v of node.localName === "stop" ? [cs.stopColor] : [cs.fill, cs.stroke]) {
+        const c = C.parse((v && v.match(colorRe("")) || [""])[0]);
+        if (!c || !c[3] || C.oklchChroma(c) < 0.05) continue;
+        seen.add(C.format(C.q8([c[0], c[1], c[2], 1])));
+        if (seen.size > 3) return true;
+      }
+    }
+    return false;
+  }
+
+  function svgWithOpaqueBackdrop(svg, C) {
+    const r = svg.getBoundingClientRect();
+    if (r.width <= 0.4 * innerWidth || r.height <= 0.4 * innerHeight) return false;
+    const first = svg.firstElementChild;
+    if (!first || first.localName !== "rect") return false;
+    const w = first.getAttribute("width");
+    const fill = C.parse(getComputedStyle(first).fill);
+    return !!fill && fill[3] >= 1 && (w === "100%" || first.getBoundingClientRect().width >= r.width - 1);
+  }
+
+  function docRect(el) {
+    const b = el.getBoundingClientRect();
+    return { x1: b.left + scrollX, y1: b.top + scrollY, x2: b.right + scrollX, y2: b.bottom + scrollY };
+  }
+
+  function composedParent(n) {
+    return n.parentNode && n.parentNode.host ? n.parentNode.host : n.parentNode;
+  }
+
+  function precedes(a, b) {
+    if (a === b) return false;
+    const pos = a.compareDocumentPosition(b);
+    if (!(pos & Node.DOCUMENT_POSITION_DISCONNECTED)) return !!(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+    for (let n = composedParent(b); n; n = composedParent(n)) if (n === a) return true;
+    return false;
+  }
+
+  function rootContext(settings, C) {
+    const white = [1, 1, 1, 1];
+    return {
+      filtered: false,
+      b: settings.whitePoint,
+      preserve: false,
+      authColor: null,
+      paintColor: null,
+      authFill: null,
+      paintFill: null,
+      authStroke: null,
+      paintStroke: null,
+      backdrop: null,
+      under: C.neutralize(white, settings.strength, settings.whitePoint),
+      elevated: false,
+      positioned: false,
+    };
+  }
+
+  function makeState(settings, C, doc, systemDark) {
+    return {
+      quirks: quirkSelectors(doc.location, settings.quirks),
+      meta: root.ADMDetect.metaScheme(doc),
+      systemDark,
+      elevated: new Map(),
+      backdrops: new Map(),
+      bands: new Map(),
+      settings,
+    };
+  }
+
+  function emitIfChanged(decls, prop, authored, painted, parentPaint) {
+    if (!authored || !painted) return;
+    const a = root.ADMColor.format(authored);
+    const p = root.ADMColor.format(painted);
+    if (p !== a || (parentPaint && root.ADMColor.format(parentPaint) !== p)) decls[prop] = p;
+  }
+
+  // Port of adjustStyleInternal: the filter is inherited, dropped on dark surfaces, re-set on light ones.
+  function adjustElement(el, cs, pctx, state, C) {
+    const S = state.settings;
+    const ctx = { ...pctx };
+    const decls = {};
+    const tag = el.tagName;
+    const svg = el.namespaceURI === SVGNS;
+    const isRoot = el === document.documentElement;
+    const isBody = el === document.body;
+    const N = (c, b = ctx.b) => C.neutralize(c, S.strength, b);
+    ctx.forced = false;
+    ctx.elevated = hasElevationSignal(cs, C);
+    ctx.positioned = positioned(cs);
+
+    const ls = layers(cs);
+    const bg = C.parse(cs.backgroundColor) || [0, 0, 0, 0];
+    const clipText = /text/.test(cs.backgroundClip || "");
+    const optOut = root.ADMDetect.elementOptOut(cs, state.meta, state.systemDark) || (tag === "INPUT" && el.type === "color");
+
+    if (optOut) {
+      ctx.filtered = false;
+    } else if (pctx.preserve || matches(el, state.quirks.preserve)) {
+      ctx.filtered = false;
+      ctx.preserve = true;
+    } else if (tag === "CANVAS" || tag === "VIDEO" || (svg && el.localName === "mask")) {
+      ctx.filtered = false;
+    } else if (!clipText) {
+      let decided = false;
+      const hasImage = ls.length > 0;
+      if (!isRoot) {
+        if (rasterFillsBox(ls)) (ctx.filtered = false), (decided = true);
+        else if (bg[3] > 0 || hasImage) {
+          const w = parseFloat(cs.width);
+          const h = parseFloat(cs.height);
+          if ((w > 0 && w < 8) || (h > 0 && h < 8)) decided = true;
+        }
+      }
+      if (!decided) {
+        if (bg[3] > 0) {
+          const L = C.luminance(bg);
+          if (L < T_LUM && bg[3] >= 0.5) ctx.filtered = false;
+          else if (bg[3] >= 0.85 || isRoot) ctx.filtered = true;
+        } else {
+          const g = S.gradientCheck === false ? null : gradientMean(ls, C);
+          if (g !== null && g < T_LUM) ctx.filtered = false;
+          else if (rasterFillsBox(ls)) ctx.filtered = false;
+          else if (isRoot) ctx.filtered = true;
+        }
+      }
+    }
+    if (svg && el.localName === "svg" && !(el.parentElement && el.parentElement.namespaceURI === SVGNS) && ctx.filtered) {
+      if (colorfulSvg(el, C) || svgWithOpaqueBackdrop(el, C)) ctx.filtered = false;
+    }
+    if (!optOut && !ctx.preserve && matches(el, state.quirks.force)) (ctx.filtered = true), (ctx.forced = true);
+
+    if (ctx.filtered && ctx.elevated && (ctx.positioned || pctx.positioned || !FORM_TAGS.has(tag))) {
+      const rect = docRect(el);
+      if (rect.x2 - rect.x1 >= 1 && rect.y2 - rect.y1 >= 1) {
+        state.elevated.set(el, rect);
+        let hits = 0;
+        for (const [other, r] of state.elevated) {
+          if (other === el || !other.isConnected || !precedes(other, el)) continue;
+          if (r.x1 < rect.x2 && rect.x1 < r.x2 && r.y1 < rect.y2 && rect.y1 < r.y2) hits++;
+        }
+        ctx.b = Math.min(S.whitePoint + Math.min(1 + hits, 2) * SURFACE_STEP, SURFACE_MAX);
+      }
+    } else state.elevated.delete(el);
+
+    const paintBg = ctx.filtered && bg[3] > 0 ? N(bg) : bg;
+    if (ctx.filtered) {
+      if (bg[3] > 0) decls["background-color"] = C.format(paintBg);
+      if (ls.some((l) => l.gradient)) {
+        decls["background-image"] = splitTop(cs.backgroundImage).map((img) => (/gradient\(/.test(img) ? C.mapColors(img, (c) => N(c)) : img)).join(", ");
+      }
+      for (const side of ["top", "right", "bottom", "left"]) {
+        if (cs.getPropertyValue(`border-${side}-style`) === "none" || !parseFloat(cs.getPropertyValue(`border-${side}-width`))) continue;
+        const c = C.parse(cs.getPropertyValue(`border-${side}-color`));
+        if (c && c[3] > 0) decls[`border-${side}-color`] = C.format(N(c));
+      }
+      for (const prop of ["text-decoration-color", "column-rule-color", "text-emphasis-color", "-webkit-text-stroke-color"]) {
+        const c = C.parse(cs.getPropertyValue(prop));
+        if (c && c[3] > 0 && cs.getPropertyValue(prop) !== cs.color) decls[prop] = C.format(N(c));
+      }
+      if (cs.textShadow && cs.textShadow !== "none") decls["text-shadow"] = C.mapColors(cs.textShadow, (c) => N(c));
+      if (S.neutralizeBlendModes !== false && cs.mixBlendMode && cs.mixBlendMode !== "normal") decls["mix-blend-mode"] = "normal";
+      if (svg) {
+        for (const prop of ["stop-color", "flood-color", "lighting-color"]) {
+          const c = C.parse(cs.getPropertyValue(prop));
+          if (c && c[3] > 0) decls[prop] = C.format(N(c));
+        }
+      }
+    }
+    if (cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) > 0) {
+      const c = C.parse(cs.outlineColor);
+      if (c && (ctx.filtered || pctx.filtered)) decls["outline-color"] = C.format(N(c, ctx.filtered ? ctx.b : pctx.b));
+    }
+    const shadows = shadowParts(cs.boxShadow);
+    const raised = ctx.filtered && paintBg[3] >= 1 && (ctx.elevated || pctx.elevated) && (ctx.positioned || pctx.positioned || !FORM_TAGS.has(tag));
+    if ((ctx.filtered && shadows.length) || raised) {
+      const out = shadows.map((s) => {
+        const c = s.color && C.parse(s.color);
+        if (!c || !ctx.filtered) return s.part;
+        const [x = 0, y = 0, blur = 0] = s.lengths;
+        if ((x || y || blur) && C.luminance(c) <= DEPTH_CUE) return s.part;
+        return s.part.replace(s.color, C.format(N(c)));
+      });
+      if (raised && (S.surfaceDepthMode === undefined || S.surfaceDepthMode >= 2)) {
+        const [h, sat] = C.toHsl(paintBg);
+        out.push(`inset 0 0 0 1px ${C.format(C.fromHsl(h, sat, 0.235, 1))}`);
+      }
+      if (out.length) decls["box-shadow"] = out.join(", ");
+    }
+
+    let own = recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, isRoot || isBody, N, C);
+    if (/^(IMG|CANVAS|VIDEO)$/.test(tag) || (tag === "INPUT" && el.type === "image")) own = { c0: null, c1: null, flag0: true };
+    setBackdrop(state, el, own ? { ...own, rect: docRect(el), el } : null);
+    ctx.backdrop = own || pctx.backdrop;
+
+    const authColor = C.parse(cs.color);
+    if (authColor) {
+      let paint = ctx.filtered ? N(authColor) : authColor;
+      const bd = S.adjustTextLegibility !== false ? textBackdrop(el, state, C) : null;
+      if (bd) paint = C.correctTextColor(paint, authColor, bd);
+      emitIfChanged(decls, "color", authColor, paint, pctx.paintColor);
+      ctx.authColor = authColor;
+      ctx.paintColor = paint;
+      const fillValue = cs.getPropertyValue("-webkit-text-fill-color");
+      const fillText = C.parse(fillValue);
+      if (fillText && fillValue !== cs.color && fillText[3] > 0) decls["-webkit-text-fill-color"] = C.format(ctx.filtered ? N(fillText) : fillText);
+    }
+    if (svg) {
+      for (const [prop, ak, pk] of [["fill", "authFill", "paintFill"], ["stroke", "authStroke", "paintStroke"]]) {
+        const v = cs.getPropertyValue(prop);
+        const c = C.parse((v.match(colorRe("")) || [""])[0]);
+        if (!c) continue;
+        let paint = ctx.filtered ? N(c) : c;
+        if (v === cs.color && ctx.paintColor) paint = ctx.paintColor;
+        if (!C.parse(v)) {
+          if (ctx.filtered) decls[prop] = C.mapColors(v, () => paint);
+        } else emitIfChanged(decls, prop, c, paint, pctx[pk]);
+        ctx[ak] = c;
+        ctx[pk] = paint;
+      }
+    }
+    if (isRoot && ctx.filtered) {
+      if (bg[3] === 0 && !(document.body && (C.parse(getComputedStyle(document.body).backgroundColor) || [0])[3] > 0)) {
+        decls["background-color"] = C.format(N([1, 1, 1, 1]));
+      }
+    }
+
+    let image = null;
+    if (S.adjustImages !== false && (tag === "IMG" || (tag === "INPUT" && el.type === "image"))) {
+      const url = el.currentSrc || el.src;
+      if (url && !/^blob:/.test(url)) image = { kind: "content", url, forced: ctx.forced, filtered: ctx.filtered };
+    } else if (S.adjustImages !== false && ctx.filtered && !ctx.preserve) {
+      const layer = ls.find((l) => l.url);
+      if (layer) image = { kind: "background", url: new URL(layer.url, document.baseURI).href, layer, forced: ctx.forced, svg: isSvgUrl(layer.url) };
+    }
+    return { decls, ctx, image };
+  }
+
+  // Safari samples the first line box's corners; three of four must hit the same backdrop.
+  const BAND = 256;
+
+  function setBackdrop(state, el, entry) {
+    const old = state.backdrops.get(el);
+    if (old) old.dead = true;
+    if (!entry) return state.backdrops.delete(el);
+    state.backdrops.set(el, entry);
+    for (let b = Math.floor(entry.rect.y1 / BAND); b <= Math.floor(entry.rect.y2 / BAND); b++) {
+      if (!state.bands.has(b)) state.bands.set(b, []);
+      state.bands.get(b).push(entry);
+    }
+  }
+
+  function textBackdrop(el, state, C) {
+    let text = null;
+    for (const n of el.childNodes) {
+      if (n.nodeType === 3 && /\S/.test(n.data)) {
+        text = n;
+        break;
+      }
+    }
+    if (!text || !state.backdrops.size) return null;
+    const range = state.range || (state.range = document.createRange());
+    range.selectNodeContents(text);
+    const r = range.getClientRects()[0];
+    if (!r || !r.width || !r.height) return null;
+    let x1 = r.left + scrollX, y1 = r.top + scrollY, x2 = r.right + scrollX, y2 = r.bottom + scrollY;
+    if (x2 - x1 > 4 && y2 - y1 > 4) (x1 += 2), (y1 += 2), (x2 -= 2), (y2 -= 2);
+    const votes = new Map();
+    for (const [px, py] of [[x1, y1], [x2, y1], [x1, y2], [x2, y2]]) {
+      let best = null;
+      for (const e of state.bands.get(Math.floor(py / BAND)) || []) {
+        const b = e.rect;
+        if (e.dead || px < b.x1 || px > b.x2 || py < b.y1 || py > b.y2) continue;
+        const other = e.el;
+        if (!other.isConnected || !(other === el || precedes(other, el))) continue;
+        if (!best || precedes(best[0], other)) best = [other, e];
+      }
+      if (!best || !(best[1].c0 || best[1].flag0)) continue;
+      const e = best[1];
+      const key = `${e.c0 ? C.format(e.c0) : "-"}|${e.c1 ? C.format(e.c1) : "-"}|${e.flag0}`;
+      const v = votes.get(key) || { n: 0, e };
+      v.n++;
+      votes.set(key, v);
+    }
+    let win = null;
+    for (const v of votes.values()) if (!win || v.n > win.n) win = v;
+    return win && win.n >= 3 ? win.e : null;
+  }
+
+  function recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, rootOrBody, N, C) {
+    if (cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.2 || clipText) return null;
+    const imageLayers = ls.filter((l) => l.url && (l.size === "contain" || fillsBox(l, false)));
+    const svgOrInverted = imageLayers.some((l) => isSvgUrl(l.url));
+    const rasterKept = imageLayers.some((l) => !isSvgUrl(l.url));
+    if (rootOrBody) return rasterKept ? { c0: null, c1: null, flag0: !svgOrInverted } : null;
+    const grad = ls.find((l) => l.gradient);
+    let tint = null;
+    let opaqueGrad = false;
+    if (grad) {
+      const stops = gradientStops(grad, C).map((c) => (ctx.filtered ? N(c) : c));
+      const sumA = stops.reduce((s, c) => s + c[3], 0);
+      if (stops.length && sumA > 0) {
+        tint = [0, 1, 2].map((i) => stops.reduce((s, c) => s + c[i] * c[3], 0) / sumA).concat(sumA / stops.length);
+        opaqueGrad = Math.min(...stops.map((c) => c[3])) >= 0.2;
+      }
+    }
+    const flag0 = (rasterKept && !opaqueGrad && !svgOrInverted) || (!svgOrInverted && !ctx.filtered);
+    if (imageLayers.length || opaqueGrad) return flag0 ? { c0: null, c1: null, flag0 } : null;
+    let c0 = null;
+    let c1 = null;
+    if (paintBg[3] >= 0.2) {
+      c0 = tint ? C.over(tint, paintBg) : paintBg;
+      c1 = tint ? null : bg;
+    } else if (tint) {
+      c0 = C.over(tint, (pctx.backdrop && pctx.backdrop.c0) || pctx.under);
+    }
+    return c0 ? { c0, c1, flag0 } : null;
+  }
+
+  function adjustPseudo(el, pcs, ctx, state, C) {
+    const S = state.settings;
+    const decls = {};
+    let filtered = ctx.filtered;
+    if (filtered && gradientMean(layers(pcs), C) !== null && gradientMean(layers(pcs), C) < T_LUM) filtered = false;
+    const N = (c) => C.neutralize(c, S.strength, ctx.b);
+    const color = C.parse(pcs.color);
+    if (color) {
+      const paint = filtered ? N(color) : color;
+      if (C.format(paint) !== C.format(color) || (ctx.paintColor && C.format(ctx.paintColor) !== C.format(paint))) decls.color = C.format(paint);
+    }
+    if (!filtered) return decls;
+    const bg = C.parse(pcs.backgroundColor);
+    if (bg && bg[3] > 0) decls["background-color"] = C.format(N(bg));
+    if (/gradient\(/.test(pcs.backgroundImage)) decls["background-image"] = C.mapColors(pcs.backgroundImage, N);
+    for (const side of ["top", "right", "bottom", "left"]) {
+      if (pcs.getPropertyValue(`border-${side}-style`) === "none" || !parseFloat(pcs.getPropertyValue(`border-${side}-width`))) continue;
+      const c = C.parse(pcs.getPropertyValue(`border-${side}-color`));
+      if (c && c[3] > 0) decls[`border-${side}-color`] = C.format(N(c));
+    }
+    const shadows = shadowParts(pcs.boxShadow);
+    if (shadows.length) {
+      decls["box-shadow"] = shadows.map((s) => {
+        const c = s.color && C.parse(s.color);
+        if (!c) return s.part;
+        const [x = 0, y = 0, blur = 0] = s.lengths;
+        return (x || y || blur) && C.luminance(c) <= DEPTH_CUE ? s.part : s.part.replace(s.color, C.format(N(c)));
+      }).join(", ");
+    }
+    return decls;
+  }
+
+  function baseCss(settings, C) {
+    const values = C.matrixFilterValues(true, C.neutralizeMatrix(settings.strength, settings.whitePoint));
+    const svg = `<svg xmlns='http://www.w3.org/2000/svg'><filter id='n' color-interpolation-filters='sRGB'><feColorMatrix type='matrix' values='${values}'/></filter></svg>`;
+    return [
+      ":root{color-scheme:dark !important}",
+      "[data-adm-busy],[data-adm-busy] *{transition:none !important}",
+      `[data-adm-i="1"]:is(#adm-x,*){filter:invert(1) !important}`,
+      `[data-adm-i="2"]:is(#adm-x,*){filter:invert(1) hue-rotate(180deg) !important}`,
+      `[data-adm-i="3"]:is(#adm-x,*){filter:url("data:image/svg+xml,${encodeURIComponent(svg)}#n") !important}`,
+      "",
+    ].join("\n");
+  }
+
+  function imageMode(image, res, rect) {
+    if (!res || res.error) return 0;
+    const vw = innerWidth;
+    const vh = innerHeight;
+    if (res.svg) {
+      if (image.forced) return 2;
+      if (!image.filtered && image.kind === "content") return 0;
+      if (rect && rect.width > 0.4 * vw && rect.height > 0.4 * vh) return 0;
+      return res.colorful ? 0 : 3;
+    }
+    if (image.forced) return 2;
+    if (image.kind === "content") {
+      if (!image.filtered || !rect || rect.width > 260 || rect.height > 260) return 0;
+      return res.kind;
+    }
+    return res.kind;
+  }
+
+  // Background images are only inverted for sprites: tile at least twice the box, box empty.
+  function spriteRect(el, cs, layer, natural) {
+    const box = el.getBoundingClientRect();
+    if (!box.width || !box.height || !natural.width || !natural.height) return null;
+    const size = layer.size.split(/\s+/);
+    let tw = natural.width;
+    let th = natural.height;
+    if (/px$/.test(size[0])) {
+      tw = parseFloat(size[0]);
+      th = /px$/.test(size[1] || "") ? parseFloat(size[1]) : (tw * natural.height) / natural.width;
+    } else if (size[0] !== "auto") return null;
+    if (!(tw >= 2 * box.width || th >= 2 * box.height)) return null;
+    if (box.width > 260 || box.height > 260) return null;
+    if ((el.textContent || "").trim() || el.querySelector("img,svg,video,canvas")) return null;
+    const pos = splitTop(cs.backgroundPosition)[0].split(/\s+/);
+    const px = (v) => (/px$/.test(v) ? parseFloat(v) : /^0%?$/.test(v) ? 0 : NaN);
+    const x = -px(pos[0] || "0");
+    const y = -px(pos[1] || "0");
+    if (Number.isNaN(x) || Number.isNaN(y)) return null;
+    const sx = natural.width / tw;
+    const sy = natural.height / th;
+    return { x: Math.round(x * sx), y: Math.round(y * sy), w: Math.round(box.width * sx), h: Math.round(box.height * sy) };
+  }
+
+  function replaceBackgroundUrl(bgImage, url, replacement) {
+    const parts = splitTop(bgImage);
+    let replaced = false;
+    const out = parts.map((p) => {
+      if (!replaced && /^url\(/.test(p) && p.includes(url.split("/").pop().split("?")[0])) {
+        replaced = true;
+        return replacement;
+      }
+      return p;
+    });
+    return replaced ? out.join(", ") : null;
+  }
+
+  root.ADMPolicy = { rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
+  if (typeof module !== "undefined") module.exports = root.ADMPolicy;
+})(typeof globalThis !== "undefined" ? globalThis : this);
