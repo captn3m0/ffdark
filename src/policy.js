@@ -302,6 +302,7 @@
     if (!optOut && !ctx.preserve && matches(el, state.quirks.force)) (ctx.filtered = true), (ctx.forced = true);
     ctx.ownOpaqueBg = bg[3] >= 0.85 && !ls.some((l) => l.url) ? bg : null;
     ctx.opaqueBg = ctx.ownOpaqueBg || pctx.opaqueBg;
+    ctx.filteredBefore = ctx.filtered;
     const container = state.containers && state.containers.has(el);
     ctx.inContainer = pctx.inContainer || container;
     if (container) ctx.filtered = false;
@@ -594,77 +595,143 @@
     state.swatches.get(key).push({ el, color: root.ADMColor.format(bg) });
   }
 
-  // Port of updateImageGrids: cards in light image grids keep (or are pinned to) light authored colours.
+  // Port of updateImageGrids (findings-grids.md): runs of same-size cards whose images paint at different sizes.
   function computeImageGrids(roots, info, C) {
-    const VA = innerWidth * innerHeight;
+    const VQ = (innerWidth * innerHeight) / 4;
+    const light = (c) => !!c && C.luminance(c) >= T_LUM;
+    const own = (el) => (info.get(el) || {}).ownOpaqueBg || null;
+    const above = (el) => {
+      for (let a = el.parentElement; a; a = a.parentElement) if (own(a)) return own(a);
+      return null;
+    };
     const found = new Map();
-    const cands = [];
-    const light = (c) => c && C.luminance(c) >= T_LUM;
-    const box = (el) => el.getBoundingClientRect();
+    const cards = new Map();
     for (const r of roots) {
       for (const img of r.querySelectorAll("img")) {
+        const w = Math.round(img.offsetWidth);
+        const h = Math.round(img.offsetHeight);
+        if (w < 24 || h < 24 || w * h < 4096 || w * h > VQ) continue;
         if (img.closest("header") || isSvgUrl(img.currentSrc || img.src)) continue;
-        const ir = box(img);
-        const w = Math.round(ir.width);
-        const h = Math.round(ir.height);
-        if (w < 24 || h < 24 || w * h < 4096 || w * h > VA / 4) continue;
-        const ics = getComputedStyle(img);
-        if (ics.visibility === "hidden" || parseFloat(ics.opacity) === 0) continue;
-        let card = null;
-        let rounded = null;
-        let lightCard = false;
-        let budget = 8;
-        for (let a = img.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
-          budget -= /^(A|P|OL|UL|SPAN)$/.test(a.tagName) ? 0.5 : 1;
-          if (budget < 0) break;
-          const ai = info.get(a);
-          if (ai && light(ai.ownOpaqueBg)) {
-            card = a;
-            lightCard = true;
-            break;
-          }
-          if (!rounded && parseFloat(getComputedStyle(a).borderTopLeftRadius) > 0) rounded = a;
-        }
-        card = card || rounded;
+        const card = pathACard(img, own, light);
         if (card) {
-          const cr = box(card);
-          if (cr.width < 80 || cr.height < 80 || cr.width * cr.height > VA / 4) continue;
-          if (Math.abs(cr.width - ir.width) <= 5 && Math.abs(cr.height - ir.height) <= 5) continue;
-          cands.push({ card, key: `${w}x${h}`, parent: card.parentElement, x: cr.left + scrollX, y: cr.top + scrollY, lightCard });
-        } else {
-          const parent = img.parentElement;
-          if (!parent || [...parent.children].some((c) => c !== img && !(c.tagName === "DIV" && !c.firstChild))) continue;
-          const pi = info.get(parent);
-          if (pi && light(pi.opaqueBg) && imageOpaque(img)) found.set(parent, pi.opaqueBg);
+          const [pw, ph] = paintedSize(img);
+          const prev = cards.get(card);
+          if (!prev) {
+            const f = info.get(card) || {};
+            cards.set(card, { card, kw: Math.round(card.offsetWidth), kh: Math.round(card.offsetHeight), pw, ph, light: light(own(card)), filtered: !!f.filteredBefore });
+          } else if (pw * ph > prev.pw * prev.ph) Object.assign(prev, { pw, ph });
+          continue;
         }
+        const k = pathBContainer(img, own, light, above);
+        if (k) found.set(k, above(k));
       }
     }
-    const runs = new Map();
-    for (const c of cands) {
-      const k = `${c.key}`;
-      if (!runs.has(k)) runs.set(k, new Map());
-      const byParent = runs.get(k);
-      if (!byParent.has(c.parent)) byParent.set(c.parent, []);
-      byParent.get(c.parent).push(c);
-    }
-    for (const byParent of runs.values()) {
-      for (const [parent, run] of byParent) {
-        if (run.length < 2) continue;
-        const spread = (k) => Math.max(...run.map((c) => c[k])) - Math.min(...run.map((c) => c[k]));
-        const pcs = parent && getComputedStyle(parent);
-        const carousel = pcs && /auto|scroll/.test(pcs.overflowX) && parent.scrollWidth !== parent.clientWidth;
-        if (!(spread("x") > 2 || spread("y") > 2 || !run.some((c) => c.lightCard) || carousel)) continue;
-        for (const c of run) {
-          if (paintsBeneath(c.card)) continue;
-          if (c.lightCard) found.set(c.card, null);
-          else {
-            const pi = c.card.parentElement && info.get(c.card.parentElement);
-            if (pi && light(pi.opaqueBg)) found.set(c.card, pi.opaqueBg);
-          }
-        }
-      }
+    const list = [...cards.values()].sort((a, b) => a.kw - b.kw || a.kh - b.kh);
+    for (let i = 0; i < list.length; ) {
+      let j = i;
+      while (j < list.length && list[j].kw === list[i].kw && list[j].kh === list[i].kh) j++;
+      if (j - i >= 2) publishBucket(list.slice(i, j), found, light, above);
+      i = j;
     }
     return found;
+  }
+
+  function pathACard(img, own, light) {
+    const ics = getComputedStyle(img);
+    if (ics.visibility === "hidden" || parseFloat(ics.opacity) === 0) return null;
+    let sum = 0;
+    let rounded = null;
+    let card = null;
+    for (let a = img.parentElement; a && sum < 8; a = a.parentElement) {
+      if (light(own(a))) {
+        card = a;
+        break;
+      }
+      if (!rounded && parseFloat(getComputedStyle(a).borderTopLeftRadius) > 0) rounded = a;
+      sum += /^(A|P|OL|UL|SPAN)$/.test(a.tagName) ? 0.5 : 1;
+    }
+    card = card || rounded;
+    if (!card || card === document.documentElement || card === document.body) return null;
+    const cw = Math.round(card.offsetWidth);
+    const ch = Math.round(card.offsetHeight);
+    if (cw < 80 || ch < 80 || cw * ch > (innerWidth * innerHeight) / 4) return null;
+    return containerMatchesImage(img, card) ? null : card;
+  }
+
+  function pathBContainer(img, own, light, above) {
+    if (!imageOpaque(img)) return null;
+    for (const sib of [img.previousElementSibling, img.nextElementSibling]) if (sib && !(sib.tagName === "DIV" && !sib.firstChild)) return null;
+    if (!light(above(img))) return null;
+    const wrap = (el) => !!el && /^(DIV|A|SPAN)$/.test(el.tagName) && el.namespaceURI === "http://www.w3.org/1999/xhtml";
+    let K = img.parentElement;
+    if (!wrap(K)) return null;
+    while (!K.previousElementSibling && !K.nextElementSibling && wrap(K.parentElement)) K = K.parentElement;
+    const area = (el) => {
+      const b = el.getBoundingClientRect();
+      return (Math.ceil(b.right) - Math.floor(b.left)) * (Math.ceil(b.bottom) - Math.floor(b.top));
+    };
+    if (area(K) >= 3 * area(img) || containerMatchesImage(img, K)) return null;
+    if (own(K) && !light(own(K))) return null;
+    return light(above(K)) && !paintsBeneath(K) ? K : null;
+  }
+
+  function publishBucket(bucket, found, light, above) {
+    const count = new Map();
+    const ancestors = (el) => {
+      const out = [];
+      for (let a = el.parentElement; a && out.length < 16; a = a.parentElement) out.push(a);
+      return out;
+    };
+    for (const c of bucket) for (const a of ancestors(c.card)) count.set(a, (count.get(a) || 0) + 1);
+    const groups = new Map();
+    for (const c of bucket) {
+      let best = null;
+      let n = 0;
+      for (const a of ancestors(c.card)) if (count.get(a) > n) (best = a), (n = count.get(a));
+      if (n < 2) continue;
+      if (!groups.has(best)) groups.set(best, []);
+      groups.get(best).push(c);
+    }
+    for (const [parent, group] of groups) {
+      if (group.length < 2) continue;
+      const spread = (k) => Math.max(...group.map((c) => c[k])) - Math.min(...group.map((c) => c[k]));
+      const pcs = getComputedStyle(parent);
+      const carousel = /auto|scroll/.test(pcs.overflowX) && parent.scrollWidth !== parent.clientWidth;
+      if (!(spread("pw") > 2 || spread("ph") > 2 || !group.some((c) => c.light) || carousel)) continue;
+      let seed;
+      for (const c of group) {
+        if (c.light) {
+          found.set(c.card, null);
+          continue;
+        }
+        if (!c.filtered) continue;
+        if (seed === undefined) seed = above(c.card);
+        if (light(seed) && !paintsBeneath(c.card)) found.set(c.card, seed);
+      }
+    }
+  }
+
+  function paintedSize(img) {
+    const cs = getComputedStyle(img);
+    const cw = img.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    const ch = img.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+    const nw = img.naturalWidth;
+    const nh = img.naturalHeight;
+    if (!nw || !nh || cs.objectFit === "fill" || !cs.objectFit) return [Math.round(cw), Math.round(ch)];
+    const fit = cs.objectFit;
+    let sc = fit === "cover" ? Math.max(cw / nw, ch / nh) : Math.min(cw / nw, ch / nh);
+    if (fit === "none") sc = 1;
+    if (fit === "scale-down") sc = Math.min(1, sc);
+    return [Math.round(nw * sc), Math.round(nh * sc)];
+  }
+
+  function containerMatchesImage(img, box) {
+    if (!imageOpaque(img)) return false;
+    const [pw, ph] = paintedSize(img);
+    const cs = getComputedStyle(img);
+    const vw = Math.min(pw, img.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight));
+    const vh = Math.min(ph, img.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom));
+    return Math.abs(Math.round(vw) - Math.round(box.offsetWidth)) <= 2 && Math.abs(Math.round(vh) - Math.round(box.offsetHeight)) <= 2;
   }
 
   function paintsBeneath(el) {

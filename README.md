@@ -189,6 +189,7 @@ uv run python -m http.server 8000 -d test/fixtures   # then http://localhost:800
 - SVG `<img>` and SVG backgrounds are rasterised at display resolution and neutralized per pixel;
   Safari restyles the SVG document itself. The "more than 3 hues" test runs on pixels.
 - "Known opaque" photos are JPEGs (URL or Resource Timing type): reading PNG headers would refetch.
+- Image grids use the exact recovered rules, assuming page zoom 1 and document order for ties.
 - Firefox injected no extension content scripts into `file://` pages in testing, even with `file:///*`.
 - Canvas is never touched, as in Safari.
 

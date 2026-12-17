@@ -7,11 +7,22 @@ Status of the follow-up work after the initial port. Each item lists what was me
 - The first commit's author was rewritten to `commits@captnemo.in`, keeping author dates.
 - The tree was verified identical before and after, then pushed with `--force-with-lease`.
 
-## 1. Image-grid positions: in progress
+## 1. Image grids: done (exact rules)
 
-- Grid candidates are compared by card position in CSS px; the binary's unit for the
-  candidate fields +0x20/+0x24 and the run sort order are being decoded from WebCore.
-- Fixture: `test/fixtures/grid.html` (four same-size product cards stay light).
+- Decoded from WebCore (`re-notes/findings-grids.md`). The old port's assumptions were wrong:
+  - The sort key is the card's rounded border-box size, not a position.
+  - The compared fields are the image's painted size after `object-fit`.
+  - The grid parent is the nearest of 16 ancestors that holds the most same-size cards.
+- A group is published when the image sizes differ by more than 2px, no card is light, or the parent is a horizontal scroller.
+- Light cards keep their colours; other filtered cards are pinned to the colour above the group.
+- Path B (lone known-opaque photo) is exact too:
+  - only the two adjacent element siblings are checked
+  - the container climbs bare div/a/span wrappers
+  - the container's area must be under 3× the image's
+  - the container must differ from the image size by more than 2px
+- Fixture `grid.html`: a uniform grid (not published, goes dark), a mixed-aspect grid (published,
+  stays white) and a lone JPEG (wrapper pinned to the page colour above it).
+- Still assumed: page zoom of 1, and document order where Safari iterates a hash set.
 
 ## 2. "Known opaque" photos: kept, with a better signal
 
