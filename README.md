@@ -182,16 +182,14 @@ uv run python -m http.server 8000 -d test/fixtures   # then http://localhost:800
 
 ## Differences from Safari
 
-- Safari transforms colours at paint time inside the engine. Here, computed styles are overridden, so
-  `getComputedStyle` reveals the adapted colours. Safari hides them from scripts; an extension cannot.
+- Safari transforms colours at paint time. Here computed styles are overridden, so `getComputedStyle`
+  shows adapted colours; reading authored values costs ~14 ms per read (sheet toggle), so no shim.
 - Colour changes that come only from `:hover`/`:focus` rules are not adapted until the DOM changes.
-- Text backdrops use Safari's 4-corner vote, but in tree order rather than true paint order, so
-  `z-index` stacking is not considered.
-- SVG background images are rasterised and neutralized per pixel. SVG `<img>` gets a CSS filter that
-  approximates the matrix (the HSL hue-rotate becomes the linear CSS one). The "more than 3 hues"
-  test runs on pixels, not on the SVG's paint list.
-- Image grids follow the recovered rules, but grid positions are compared in px and "known opaque" means JPEG.
-- `file://` pages were not adapted in testing (cause not determined); http(s) pages work.
+- Text backdrops follow CSS painting order (stacking contexts, z-index, floats), approximated per element.
+- SVG `<img>` and SVG backgrounds are rasterised at display resolution and neutralized per pixel;
+  Safari restyles the SVG document itself. The "more than 3 hues" test runs on pixels.
+- "Known opaque" photos are JPEGs (URL or Resource Timing type): reading PNG headers would refetch.
+- Firefox injected no extension content scripts into `file://` pages in testing, even with `file:///*`.
 - Canvas is never touched, as in Safari.
 
 ## License

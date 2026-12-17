@@ -91,13 +91,14 @@
     return remember(results, key, job);
   }
 
-  function transformed(url, kind, settings, svg) {
-    const key = `${kind}|${settings.strength}|${settings.whitePoint}|${url}`;
+  function transformed(url, kind, settings, svg, wanted) {
+    const dpr = Math.max(1, root.devicePixelRatio || 1);
+    const key = `${kind}|${settings.strength}|${settings.whitePoint}|${wanted || ""}|${url}`;
     if (outputs.has(key)) return outputs.get(key);
     const job = (async () => {
       const img = await load(url);
       const nat = size(img);
-      const scale = svg ? Math.min(2, Math.max(1, root.devicePixelRatio || 1)) : 1;
+      const scale = svg ? Math.min(4, Math.max(1, (wanted || 1) * dpr)) : 1;
       const w = Math.round(nat.width * scale);
       const h = Math.round(nat.height * scale);
       if (w * h > MAX_PIXELS) return null;

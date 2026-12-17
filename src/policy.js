@@ -231,6 +231,8 @@
       removeSet: null,
       backdrops: new Map(),
       bands: new Map(),
+      paint: new WeakMap(),
+      pendingText: [],
       settings,
     };
   }
@@ -253,6 +255,7 @@
     const isBody = el === document.body;
     const N = (c, b = ctx.b) => C.neutralize(c, S.strength, b);
     ctx.forced = false;
+    stackingInfo(el, cs, pctx, ctx, isRoot, state);
     ctx.elevated = hasElevationSignal(cs, C);
     ctx.positioned = positioned(cs);
 
@@ -374,9 +377,8 @@
 
     const authColor = C.parse(cs.color);
     if (authColor) {
-      let paint = ctx.filtered ? N(authColor) : authColor;
-      const bd = S.adjustTextLegibility !== false ? textBackdrop(el, state, C) : null;
-      if (bd) paint = C.correctTextColor(paint, authColor, bd);
+      const paint = ctx.filtered ? N(authColor) : authColor;
+      if (S.adjustTextLegibility !== false && hasDirectText(el)) state.pendingText.push({ el, authColor, paint, decls, ctx });
       emitIfChanged(decls, "color", authColor, paint, pctx.paintColor);
       ctx.authColor = authColor;
       ctx.paintColor = paint;
@@ -429,6 +431,79 @@
     }
   }
 
+  // CSS painting order: stacking contexts, then layers (negative z, blocks, floats, inline, z auto/0, positive z).
+  function stackingInfo(el, cs, pctx, ctx, isRoot, state) {
+    const z = cs.zIndex === "auto" ? null : parseInt(cs.zIndex, 10) || 0;
+    const positioned = cs.position !== "static";
+    const flexItem = /flex|grid/.test(pctx.display || "");
+    const set = (v) => v && v !== "none";
+    const sc = isRoot || (positioned && z !== null) || /fixed|sticky/.test(cs.position) || (flexItem && z !== null) ||
+      parseFloat(cs.opacity) < 1 || set(cs.transform) || set(cs.filter) || set(cs.perspective) || set(cs.clipPath) ||
+      set(cs.maskImage) || cs.isolation === "isolate" || (cs.mixBlendMode && cs.mixBlendMode !== "normal") ||
+      /paint|layout|strict|content/.test(cs.contain || "") || /transform|opacity|filter|z-index/.test(cs.willChange || "");
+    const atomic = sc || positioned;
+    const rank = atomic ? (z !== null && z < 0 ? 0 : z > 0 ? 5 : 4) : cs.float !== "none" ? 2 : /^inline/.test(cs.display) ? 3 : 1;
+    state.paint.set(el, { painter: isRoot ? null : atomic ? pctx.realSC : pctx.paintRoot, rank, z: z || 0, atomic });
+    ctx.realSC = sc ? el : pctx.realSC;
+    ctx.paintRoot = atomic ? el : pctx.paintRoot;
+    ctx.display = cs.display;
+  }
+
+  function paintChain(el, state) {
+    const out = [];
+    for (let x = el; x && out.length < 64; ) {
+      out.push(x);
+      const p = state.paint.get(x);
+      x = p ? p.painter : null;
+    }
+    return out;
+  }
+
+  function paintsBefore(a, b, state, bIsText) {
+    if (a === b) return true;
+    const pa0 = state.paint.get(a);
+    const pb0 = state.paint.get(b);
+    if (!pa0 || !pb0) return precedes(a, b);
+    const ca = paintChain(a, state);
+    const cb = paintChain(b, state);
+    const inB = new Set(cb);
+    const ia = ca.findIndex((x) => inB.has(x));
+    if (ia < 0) return precedes(a, b);
+    const S = ca[ia];
+    if (S === a) return true;
+    const ib = cb.indexOf(S);
+    const pa = ca[ia - 1] || a;
+    const ka = state.paint.get(pa);
+    let pb = ib > 0 ? cb[ib - 1] : b;
+    let kb = state.paint.get(pb);
+    if (S === b) {
+      if (!bIsText) return false;
+      pb = b;
+      kb = { rank: 3, z: 0 };
+    } else if (bIsText && pb === b && !pb0.atomic) kb = { rank: 3, z: 0 };
+    if (ka.rank !== kb.rank) return ka.rank < kb.rank;
+    if ((ka.rank === 0 || ka.rank === 5) && ka.z !== kb.z) return ka.z < kb.z;
+    return pa === pb || precedes(pa, pb);
+  }
+
+  function hasDirectText(el) {
+    for (const n of el.childNodes) if (n.nodeType === 3 && /\S/.test(n.data)) return true;
+    return false;
+  }
+
+  // Like Safari, text backdrops are resolved after every backdrop of the pass has been recorded.
+  function finishText(state, C) {
+    for (const t of state.pendingText) {
+      const bd = textBackdrop(t.el, state, C);
+      if (!bd) continue;
+      const fixed = C.correctTextColor(t.paint, t.authColor, bd);
+      if (C.format(fixed) === C.format(t.paint)) continue;
+      t.decls.color = C.format(fixed);
+      t.ctx.paintColor = fixed;
+    }
+    state.pendingText = [];
+  }
+
   function textBackdrop(el, state, C) {
     let text = null;
     for (const n of el.childNodes) {
@@ -455,8 +530,8 @@
         const b = e.rect;
         if (e.dead || px < b.x1 || px > b.x2 || py < b.y1 || py > b.y2) continue;
         const other = e.el;
-        if (!other.isConnected || (excludeSelf && other === el) || !(other === el || precedes(other, el))) continue;
-        if (!best || precedes(best[0], other)) best = [other, e];
+        if (!other.isConnected || (excludeSelf && other === el) || !paintsBefore(other, el, state, !excludeSelf)) continue;
+        if (!best || paintsBefore(best[0], other, state, false)) best = [other, e];
       }
       if (!best || !(best[1].c0 || best[1].flag0)) continue;
       const e = best[1];
@@ -602,8 +677,14 @@
     return false;
   }
 
+  function knownOpaqueFormat(url) {
+    if (/^data:image\/jpe?g|\.jpe?g([?#]|$)/i.test(url)) return true;
+    const entry = performance.getEntriesByName(url)[0];
+    return !!(entry && /jpe?g/i.test(entry.contentType || ""));
+  }
+
   function imageOpaque(img) {
-    if (!/^data:image\/jpe?g|\.jpe?g([?#]|$)/i.test(img.currentSrc || img.src)) return false;
+    if (!knownOpaqueFormat(img.currentSrc || img.src)) return false;
     try {
       const c = new OffscreenCanvas(8, 8);
       const g = c.getContext("2d", { willReadFrequently: true });
@@ -665,7 +746,12 @@
     const N = (c) => C.neutralize(c, S.strength, ctx.b);
     const color = C.parse(pcs.color);
     if (color) {
-      const paint = filtered ? N(color) : color;
+      let paint = filtered ? N(color) : color;
+      if (S.adjustTextLegibility !== false && /^["']/.test(pcs.content)) {
+        const pbg = C.parse(pcs.backgroundColor) || [0, 0, 0, 0];
+        const bd = pbg[3] >= 0.2 && parseFloat(pcs.opacity) >= 0.2 ? { c0: filtered ? N(pbg) : pbg, c1: pbg, flag0: !filtered, flag1: filtered } : dominantBackdrop(el.getBoundingClientRect(), el, state, C, false);
+        if (bd) paint = C.correctTextColor(paint, color, bd);
+      }
       if (C.format(paint) !== C.format(color) || (ctx.paintColor && C.format(ctx.paintColor) !== C.format(paint))) decls.color = C.format(paint);
     }
     if (!filtered) return decls;
@@ -756,6 +842,6 @@
     return replaced ? out.join(", ") : null;
   }
 
-  root.ADMPolicy = { computeImageGrids, imageVetoed, finishSwatches, rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
+  root.ADMPolicy = { finishText, computeImageGrids, imageVetoed, finishSwatches, rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
   if (typeof module !== "undefined") module.exports = root.ADMPolicy;
 })(typeof globalThis !== "undefined" ? globalThis : this);

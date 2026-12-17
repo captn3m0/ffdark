@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>ADM fixture: paint order</title>
+<style>body{background:#fff;color:#222;font:16px system-ui;padding:16px}
+.zwrap{position:relative;isolation:isolate;padding:16px;width:360px}
+.ztext{position:relative;color:#ff9999;margin:0}
+.zpanel{position:absolute;inset:0;z-index:-1;background:#ffe0e0}
+.owrap{position:relative;margin-top:16px;padding:16px;width:360px}
+.over{position:absolute;inset:0;z-index:3;background:rgba(0,0,0,.6);pointer-events:none}
+.otext{color:#ff9999;margin:0;background:transparent}
+.obox{background:#ffe0e0;padding:0}</style></head>
+<body>
+<div class="zwrap"><p class="ztext">Text before its z-index:-1 panel in the DOM</p><div class="zpanel"></div></div>
+<div class="owrap"><div class="over"></div><div class="obox"><p class="otext">Text under a later-painted overlay</p></div></div>
+</body></html>

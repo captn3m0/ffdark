@@ -20,6 +20,7 @@
   .buy { background: #111; color: #fff; border: 0; padding: 6px 12px; border-radius: 6px; }
   .sw { display: flex; gap: 6px; } .sw span { width: 24px; height: 24px; }
   #overlay { position: absolute; left: 160px; top: 20px; }
+  .tag::before { content: "NEW "; color: #555; }
   .hero { position: relative; width: 300px; }
   .hero img { display: block; width: 300px; height: 120px; }
   .caption { position: absolute; left: 12px; top: 44px; margin: 0; color: #fff; font-weight: bold; }
@@ -34,6 +35,7 @@
     <h2>Card heading</h2>
     <p>Body text in a raised card. <a href="#">A link</a>. <span class="muted">Muted gray text.</span></p>
     <p class="low">Near-invisible text by design.</p>
+    <p class="tag">Pseudo label</p> <img id="svgicon" src="icon.svg" width="48" height="48" alt="svg icon">
     <button class="btn">Primary</button> <button class="ghost">Secondary</button> <button class="buy">Buy</button>
     <div><div class="sw"><span style="background:#e53935"></span><span style="background:#43a047"></span><span style="background:#1e88e5"></span></div></div>
   </section>

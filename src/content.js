@@ -126,8 +126,7 @@
       const cs = getComputedStyle(el);
       const result = P.adjustElement(el, cs, ctx, state, C);
       info.set(el, result.ctx);
-      const w = { el, attrs: {} };
-      if (Object.keys(result.decls).length) w.attrs[ATTR] = ["e", result.decls];
+      const w = { el, attrs: { [ATTR]: ["e", result.decls] } };
       for (const [pseudo, attr, kind] of [["::before", ATTR_BEFORE, "b"], ["::after", ATTR_AFTER, "a"]]) {
         const pcs = getComputedStyle(el, pseudo);
         if (!pcs || pcs.content === "none" || pcs.content === "normal") continue;
@@ -164,18 +163,22 @@
     newShadows = [];
     withAuthoredStyles(() => {
       for (const r of roots) computeSubtree(r, writes, images);
-      if (!state.swatches) return;
-      const removed = P.finishSwatches(state);
-      const index = new Map(writes.map((w, i) => [w.el, i]));
-      for (const el of removed) {
-        const again = [];
-        computeSubtree(el, again, []);
-        if (index.has(el)) writes[index.get(el)] = again[0];
+      if (state.swatches) {
+        const removed = P.finishSwatches(state);
+        const index = new Map(writes.map((w, i) => [w.el, i]));
+        for (const el of removed) {
+          const again = [];
+          computeSubtree(el, again, []);
+          if (index.has(el)) writes[index.get(el)] = again[0];
+        }
       }
+      P.finishText(state, C);
     });
     ensureStyle();
     for (const sr of newShadows) adoptShadow(sr);
-    for (const { el, attrs } of writes) for (const [attr, [kind, decls]] of Object.entries(attrs)) el.setAttribute(attr, blockId(kind, decls));
+    for (const { el, attrs } of writes) {
+      for (const [attr, [kind, decls]] of Object.entries(attrs)) if (Object.keys(decls).length) el.setAttribute(attr, blockId(kind, decls));
+    }
     flushRules();
     for (const job of images) handleImage(job);
   }
@@ -194,6 +197,11 @@
       const veto = settings.adjustTextLegibility !== false && !image.forced && P.imageVetoed(el, state, C);
       let mode = P.imageMode({ ...image, veto }, res, box);
       if (veto && !svg) mode = 0;
+      if (mode === 3) {
+        const nat = res.width || box.width;
+        const repl = await I.transformed(image.url, 3, settings, true, Math.round((box.width / nat) * 4) / 4);
+        if (repl && active && el.isConnected) return addDecls(el, { content: repl });
+      }
       if (mode) el.setAttribute(ATTR_IMG, String(mode));
       return;
     }
@@ -216,13 +224,17 @@
     if (!replacement || !active || !el.isConnected) return;
     const layered = P.replaceBackgroundUrl(cs.backgroundImage, image.url, replacement);
     if (!layered) return;
+    addDecls(el, { "background-image": layered });
+  }
+
+  function addDecls(el, extra) {
     const base = blockCss.get(el.getAttribute(ATTR) || "") || "";
     const decls = {};
     for (const d of base.split(";")) {
       const m = /^([^:]+):(.*) !important$/.exec(d.trim());
       if (m) decls[m[1]] = m[2];
     }
-    decls["background-image"] = layered;
+    Object.assign(decls, extra);
     el.setAttribute(ATTR, blockId("e", decls));
     flushRules();
   }
