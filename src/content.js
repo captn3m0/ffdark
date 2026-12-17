@@ -162,6 +162,14 @@
     newShadows = [];
     withAuthoredStyles(() => {
       for (const r of roots) computeSubtree(r, writes, images);
+      if (!state.swatches) return;
+      const removed = P.finishSwatches(state);
+      const index = new Map(writes.map((w, i) => [w.el, i]));
+      for (const el of removed) {
+        const again = [];
+        computeSubtree(el, again, []);
+        if (index.has(el)) writes[index.get(el)] = again[0];
+      }
     });
     ensureStyle();
     for (const sr of newShadows) adoptShadow(sr);
@@ -181,7 +189,9 @@
       if (image.forced && !svg) return el.setAttribute(ATTR_IMG, "2");
       const res = await I.classify(image.url, { element: el, svg, fallback: box });
       if (!active || !el.isConnected) return;
-      const mode = P.imageMode(image, res, box);
+      const veto = settings.adjustTextLegibility !== false && !image.forced && P.imageVetoed(el, state, C);
+      let mode = P.imageMode({ ...image, veto }, res, box);
+      if (veto && !svg) mode = 0;
       if (mode) el.setAttribute(ATTR_IMG, String(mode));
       return;
     }

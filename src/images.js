@@ -85,6 +85,7 @@
         height: nat.height,
         svg: !!svg,
         colorful: !!svg && !!px && svgColorful(px),
+        opaque: !!svg && !!px && px.data.every((v, i) => i % 4 !== 3 || v === 255),
       };
     })().catch(() => ({ kind: 0, error: true }));
     return remember(results, key, job);

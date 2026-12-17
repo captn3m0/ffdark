@@ -227,6 +227,8 @@
       meta: root.ADMDetect.metaScheme(doc),
       systemDark,
       elevated: new Map(),
+      swatches: new Map(),
+      removeSet: null,
       backdrops: new Map(),
       bands: new Map(),
       settings,
@@ -272,15 +274,14 @@
       if (!isRoot) {
         if (rasterFillsBox(ls)) (ctx.filtered = false), (decided = true);
         else if (bg[3] > 0 || hasImage) {
-          const w = parseFloat(cs.width);
-          const h = parseFloat(cs.height);
-          if ((w > 0 && w < 8) || (h > 0 && h < 8)) decided = true;
+          const r = el.getBoundingClientRect();
+          if ((r.width > 0 && r.width < 8) || (r.height > 0 && r.height < 8)) decided = true;
         }
       }
       if (!decided) {
         if (bg[3] > 0) {
           const L = C.luminance(bg);
-          if (L < T_LUM && bg[3] >= 0.5) ctx.filtered = false;
+          if (L < T_LUM && bg[3] >= 0.5 && !darkControlStaysFiltered(el, bg, pctx, S, C)) ctx.filtered = false;
           else if (bg[3] >= 0.85 || isRoot) ctx.filtered = true;
         } else {
           const g = S.gradientCheck === false ? null : gradientMean(ls, C);
@@ -293,7 +294,11 @@
     if (svg && el.localName === "svg" && !(el.parentElement && el.parentElement.namespaceURI === SVGNS) && ctx.filtered) {
       if (colorfulSvg(el, C) || svgWithOpaqueBackdrop(el, C)) ctx.filtered = false;
     }
+    if (state.removeSet && state.removeSet.has(el)) ctx.filtered = false;
+    else collectSwatch(el, cs, ls, bg, tag, state);
     if (!optOut && !ctx.preserve && matches(el, state.quirks.force)) (ctx.filtered = true), (ctx.forced = true);
+    ctx.opaqueBg = bg[3] >= 0.85 && !ls.some((l) => l.url) ? bg : pctx.opaqueBg;
+    const overlay = differenceOverlay(el, cs, ls, bg, C);
 
     if (ctx.filtered && ctx.elevated && (ctx.positioned || pctx.positioned || !FORM_TAGS.has(tag))) {
       const rect = docRect(el);
@@ -332,6 +337,7 @@
         }
       }
     }
+    if (overlay) decls["background-color"] = "transparent";
     if (cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) > 0) {
       const c = C.parse(cs.outlineColor);
       if (c && (ctx.filtered || pctx.filtered)) decls["outline-color"] = C.format(N(c, ctx.filtered ? ctx.b : pctx.b));
@@ -354,7 +360,8 @@
     }
 
     let own = recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, isRoot || isBody, N, C);
-    if (/^(IMG|CANVAS|VIDEO)$/.test(tag) || (tag === "INPUT" && el.type === "image")) own = { c0: null, c1: null, flag0: true };
+    if (/^(IMG|CANVAS|VIDEO)$/.test(tag) || (tag === "INPUT" && el.type === "image")) own = { c0: null, c1: null, flag0: true, flag1: false };
+    if (own && own.flag1 === undefined) own.flag1 = !own.flag0 && ctx.filtered;
     setBackdrop(state, el, own ? { ...own, rect: docRect(el), el } : null);
     ctx.backdrop = own || pctx.backdrop;
 
@@ -428,6 +435,10 @@
     range.selectNodeContents(text);
     const r = range.getClientRects()[0];
     if (!r || !r.width || !r.height) return null;
+    return dominantBackdrop(r, el, state, C, false);
+  }
+
+  function dominantBackdrop(r, el, state, C, excludeSelf) {
     let x1 = r.left + scrollX, y1 = r.top + scrollY, x2 = r.right + scrollX, y2 = r.bottom + scrollY;
     if (x2 - x1 > 4 && y2 - y1 > 4) (x1 += 2), (y1 += 2), (x2 -= 2), (y2 -= 2);
     const votes = new Map();
@@ -437,12 +448,12 @@
         const b = e.rect;
         if (e.dead || px < b.x1 || px > b.x2 || py < b.y1 || py > b.y2) continue;
         const other = e.el;
-        if (!other.isConnected || !(other === el || precedes(other, el))) continue;
+        if (!other.isConnected || (excludeSelf && other === el) || !(other === el || precedes(other, el))) continue;
         if (!best || precedes(best[0], other)) best = [other, e];
       }
       if (!best || !(best[1].c0 || best[1].flag0)) continue;
       const e = best[1];
-      const key = `${e.c0 ? C.format(e.c0) : "-"}|${e.c1 ? C.format(e.c1) : "-"}|${e.flag0}`;
+      const key = `${e.c0 ? C.format(e.c0) : "-"}|${e.c1 ? C.format(e.c1) : "-"}|${e.flag0}|${e.flag1}`;
       const v = votes.get(key) || { n: 0, e };
       v.n++;
       votes.set(key, v);
@@ -450,6 +461,66 @@
     let win = null;
     for (const v of votes.values()) if (!win || v.n > win.n) win = v;
     return win && win.n >= 3 ? win.e : null;
+  }
+
+  // Port of updateImageBackdrop: an icon on an authored (untransformed) surface keeps its pixels.
+  function imageVetoed(el, state, C) {
+    if (!state.backdrops.size) return false;
+    const bd = dominantBackdrop(el.getBoundingClientRect(), el, state, C, true);
+    return !(!bd || (!bd.c0 && !bd.flag0) || bd.flag1);
+  }
+
+  const CONTROL_INPUTS = new Set(["button", "submit", "reset", "image"]);
+
+  function darkControlStaysFiltered(el, bg, pctx, S, C) {
+    const tag = el.tagName;
+    const role = (el.getAttribute("role") || "").toLowerCase() === "button";
+    const control = tag === "BUTTON" || (tag === "INPUT" && CONTROL_INPUTS.has(el.type)) || (tag === "A" && el.hasAttribute("href")) || (tag === "LABEL" && el.control) || role;
+    if (!control) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width > 400 || r.height > 400) return false;
+    for (const img of el.querySelectorAll("img")) if (!isSvgUrl(img.currentSrc || img.src)) return false;
+    const P = pctx.opaqueBg || [1, 1, 1, 1];
+    const Lb = C.luminance(bg);
+    const ratio = (a, b) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+    return ratio(Lb, C.luminance(C.neutralize(P, S.strength, S.whitePoint))) < ratio(Lb, C.luminance(P));
+  }
+
+  function differenceOverlay(el, cs, ls, bg, C) {
+    if (cs.mixBlendMode !== "difference" || cs.position !== "fixed" || el.children.length || (el.textContent || "").trim()) return false;
+    if (ls.length || (cs.maskImage && cs.maskImage !== "none") || (cs.filter && cs.filter !== "none")) return false;
+    if (!(bg[3] > 0) || C.luminance(bg) < T_LUM) return false;
+    const r = el.getBoundingClientRect();
+    const w = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+    const h = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+    return w * h >= 0.8 * innerWidth * innerHeight;
+  }
+
+  const REPLACED = new Set(["IMG", "VIDEO", "CANVAS", "IFRAME", "EMBED", "OBJECT", "INPUT", "SELECT", "TEXTAREA", "svg"]);
+
+  function collectSwatch(el, cs, ls, bg, tag, state) {
+    if (!state.swatches || REPLACED.has(tag) || el.children.length || (el.textContent || "").trim()) return;
+    if (ls.length || bg[3] !== 1 || (cs.maskImage && cs.maskImage !== "none") || (cs.filter && cs.filter !== "none") || (cs.clipPath && cs.clipPath !== "none")) return;
+    const r = el.getBoundingClientRect();
+    const lo = Math.min(r.width, r.height);
+    const hi = Math.max(r.width, r.height);
+    if (lo < 12 || hi > 64 || hi / lo > 1.25) return;
+    const parent = el.parentElement;
+    const key = (parent && parent.parentElement) || parent;
+    if (!key) return;
+    if (!state.swatches.has(key)) state.swatches.set(key, []);
+    state.swatches.get(key).push({ el, color: root.ADMColor.format(bg) });
+  }
+
+  function finishSwatches(state) {
+    const removed = [];
+    for (const group of state.swatches.values()) {
+      if (new Set(group.map((g) => g.color)).size < 2) continue;
+      for (const g of group) removed.push(g.el);
+    }
+    state.removeSet = new Set(removed);
+    state.swatches = null;
+    return removed;
   }
 
   function recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, rootOrBody, N, C) {
@@ -529,13 +600,12 @@
 
   function imageMode(image, res, rect) {
     if (!res || res.error) return 0;
-    const vw = innerWidth;
-    const vh = innerHeight;
     if (res.svg) {
-      if (image.forced) return 2;
-      if (!image.filtered && image.kind === "content") return 0;
-      if (rect && rect.width > 0.4 * vw && rect.height > 0.4 * vh) return 0;
-      return res.colorful ? 0 : 3;
+      if (!image.filtered) return 0;
+      if (image.forced || image.kind !== "content") return 3;
+      if (res.colorful) return 0;
+      if (rect && rect.width > 0.4 * innerWidth && rect.height > 0.4 * innerHeight) return 3;
+      return res.opaque || image.veto ? 0 : 3;
     }
     if (image.forced) return 2;
     if (image.kind === "content") {
@@ -582,6 +652,6 @@
     return replaced ? out.join(", ") : null;
   }
 
-  root.ADMPolicy = { rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
+  root.ADMPolicy = { imageVetoed, finishSwatches, rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
   if (typeof module !== "undefined") module.exports = root.ADMPolicy;
 })(typeof globalThis !== "undefined" ? globalThis : this);

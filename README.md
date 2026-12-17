@@ -25,6 +25,7 @@ Only parameters and decision logic were taken; the code here is written from scr
 | Page detection: authored themes, style score, area estimate | binary (`PageAppearanceEstimator`) |
 | Text contrast: WCAG 4.5:1, 8-step lightness bisection, 4-corner backdrop vote | binary (`textColorCorrectedForAutomaticDarkMode`) |
 | Per-element filter placement, raised surfaces, 21 site quirks | binary (`adjustStyleInternal`, `axCustomColorModeElementQuirks`) |
+| Dark controls, colour swatches, difference overlays, image veto | binary (`adjustAfterLayout`, `updateImageBackdrop`) |
 | Image classifier and inversion matrices | binary (`ImageInversionClassifier::classify`) |
 | Dark shadows kept as depth cues, raised-surface hairlines | binary (`isDepthCueColor`, `strokeSurfaceHairline`) |
 
@@ -187,8 +188,7 @@ uv run python -m http.server 8000 -d test/fixtures   # then http://localhost:800
 - SVG background images are rasterised and neutralized per pixel. SVG `<img>` gets a CSS filter that
   approximates the matrix (the HSL hue-rotate becomes the linear CSS one). The "more than 3 hues"
   test runs on pixels, not on the SVG's paint list.
-- Not ported: image-grid container pinning and some post-layout element sets, whose rules were not
-  fully recovered.
+- Not ported: image-grid container pinning (`updateImageGrids`), whose rules were only partly recovered.
 - `file://` pages were not adapted in testing (cause not determined); http(s) pages work.
 - Canvas is never touched, as in Safari.
 
