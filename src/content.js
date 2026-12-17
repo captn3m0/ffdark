@@ -25,6 +25,8 @@
   let blockCss = new Map();
   let pendingRules = [];
   let state = null;
+  let containers = new Map();
+  let gridTimer = 0;
   const shadows = new Map();
   const pendingDefs = new Set();
   const info = new WeakMap();
@@ -235,7 +237,7 @@
       dirty.clear();
       const top = roots.filter((n) => !roots.some((o) => o !== n && o.contains(n)));
       if (observer) observer.disconnect();
-      if (top.includes(document.documentElement)) state = P.makeState(settings, C, document, darkQuery.matches);
+      if (top.includes(document.documentElement)) (state = P.makeState(settings, C, document, darkQuery.matches)), (state.containers = containers), scheduleGrids();
       processRoots(top);
       observe();
     };
@@ -292,7 +294,7 @@
   function activate() {
     if (active || !document.documentElement) return;
     active = true;
-    state = P.makeState(settings, C, document, darkQuery.matches);
+    (state = P.makeState(settings, C, document, darkQuery.matches)), (state.containers = containers), scheduleGrids();
     ensureStyle();
     document.documentElement.setAttribute("data-adm-busy", "");
     processRoots([document.documentElement]);
@@ -318,6 +320,8 @@
     blocks = new Map();
     blockCss = new Map();
     pendingRules = [];
+    containers = new Map();
+    clearTimeout(gridTimer);
     if (document.documentElement) stripSubtree(document.documentElement);
   }
 
@@ -351,7 +355,27 @@
     if (active && t && t.tagName === "IMG") {
       dirty.add(t);
       scheduleFlush(100);
+      scheduleGrids();
     }
+  }
+
+  function scheduleGrids() {
+    clearTimeout(gridTimer);
+    gridTimer = setTimeout(updateGrids, 200);
+  }
+
+  // Grid containers depend on image sizes, so they are recomputed after passes and image loads.
+  function updateGrids() {
+    if (!active || !document.body || settings.preserveImageGrids === false) return;
+    const next = P.computeImageGrids([document, ...shadows.keys()], info, C);
+    const key = (c) => (c ? C.format(c) : "-");
+    const changed = [];
+    for (const [el, c] of next) if (!containers.has(el) || key(containers.get(el)) !== key(c)) changed.push(el);
+    for (const el of containers.keys()) if (!next.has(el)) changed.push(el);
+    containers = next;
+    if (state) state.containers = next;
+    for (const el of changed) if (el.isConnected) dirty.add(el);
+    if (changed.length) scheduleFlush(0);
   }
 
   function apply() {

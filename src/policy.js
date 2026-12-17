@@ -282,7 +282,7 @@
         if (bg[3] > 0) {
           const L = C.luminance(bg);
           if (L < T_LUM && bg[3] >= 0.5 && !darkControlStaysFiltered(el, bg, pctx, S, C)) ctx.filtered = false;
-          else if (bg[3] >= 0.85 || isRoot) ctx.filtered = true;
+          else if ((bg[3] >= 0.85 && !pctx.inContainer) || isRoot) ctx.filtered = true;
         } else {
           const g = S.gradientCheck === false ? null : gradientMean(ls, C);
           if (g !== null && g < T_LUM) ctx.filtered = false;
@@ -297,7 +297,11 @@
     if (state.removeSet && state.removeSet.has(el)) ctx.filtered = false;
     else collectSwatch(el, cs, ls, bg, tag, state);
     if (!optOut && !ctx.preserve && matches(el, state.quirks.force)) (ctx.filtered = true), (ctx.forced = true);
-    ctx.opaqueBg = bg[3] >= 0.85 && !ls.some((l) => l.url) ? bg : pctx.opaqueBg;
+    ctx.ownOpaqueBg = bg[3] >= 0.85 && !ls.some((l) => l.url) ? bg : null;
+    ctx.opaqueBg = ctx.ownOpaqueBg || pctx.opaqueBg;
+    const container = state.containers && state.containers.has(el);
+    ctx.inContainer = pctx.inContainer || container;
+    if (container) ctx.filtered = false;
     const overlay = differenceOverlay(el, cs, ls, bg, C);
 
     if (ctx.filtered && ctx.elevated && (ctx.positioned || pctx.positioned || !FORM_TAGS.has(tag))) {
@@ -313,7 +317,8 @@
       }
     } else state.elevated.delete(el);
 
-    const paintBg = ctx.filtered && bg[3] > 0 ? N(bg) : bg;
+    const pinned = container ? state.containers.get(el) : null;
+    const paintBg = pinned || (ctx.filtered && bg[3] > 0 ? N(bg) : bg);
     if (ctx.filtered) {
       if (bg[3] > 0) decls["background-color"] = C.format(paintBg);
       if (ls.some((l) => l.gradient)) {
@@ -338,6 +343,7 @@
       }
     }
     if (overlay) decls["background-color"] = "transparent";
+    else if (container && state.containers.get(el)) decls["background-color"] = C.format(state.containers.get(el));
     if (cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) > 0) {
       const c = C.parse(cs.outlineColor);
       if (c && (ctx.filtered || pctx.filtered)) decls["outline-color"] = C.format(N(c, ctx.filtered ? ctx.b : pctx.b));
@@ -362,6 +368,7 @@
     let own = recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, isRoot || isBody, N, C);
     if (/^(IMG|CANVAS|VIDEO)$/.test(tag) || (tag === "INPUT" && el.type === "image")) own = { c0: null, c1: null, flag0: true, flag1: false };
     if (own && own.flag1 === undefined) own.flag1 = !own.flag0 && ctx.filtered;
+    if (own && pinned) own.c1 = null;
     setBackdrop(state, el, own ? { ...own, rect: docRect(el), el } : null);
     ctx.backdrop = own || pctx.backdrop;
 
@@ -512,6 +519,103 @@
     state.swatches.get(key).push({ el, color: root.ADMColor.format(bg) });
   }
 
+  // Port of updateImageGrids: cards in light image grids keep (or are pinned to) light authored colours.
+  function computeImageGrids(roots, info, C) {
+    const VA = innerWidth * innerHeight;
+    const found = new Map();
+    const cands = [];
+    const light = (c) => c && C.luminance(c) >= T_LUM;
+    const box = (el) => el.getBoundingClientRect();
+    for (const r of roots) {
+      for (const img of r.querySelectorAll("img")) {
+        if (img.closest("header") || isSvgUrl(img.currentSrc || img.src)) continue;
+        const ir = box(img);
+        const w = Math.round(ir.width);
+        const h = Math.round(ir.height);
+        if (w < 24 || h < 24 || w * h < 4096 || w * h > VA / 4) continue;
+        const ics = getComputedStyle(img);
+        if (ics.visibility === "hidden" || parseFloat(ics.opacity) === 0) continue;
+        let card = null;
+        let rounded = null;
+        let lightCard = false;
+        let budget = 8;
+        for (let a = img.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+          budget -= /^(A|P|OL|UL|SPAN)$/.test(a.tagName) ? 0.5 : 1;
+          if (budget < 0) break;
+          const ai = info.get(a);
+          if (ai && light(ai.ownOpaqueBg)) {
+            card = a;
+            lightCard = true;
+            break;
+          }
+          if (!rounded && parseFloat(getComputedStyle(a).borderTopLeftRadius) > 0) rounded = a;
+        }
+        card = card || rounded;
+        if (card) {
+          const cr = box(card);
+          if (cr.width < 80 || cr.height < 80 || cr.width * cr.height > VA / 4) continue;
+          if (Math.abs(cr.width - ir.width) <= 5 && Math.abs(cr.height - ir.height) <= 5) continue;
+          cands.push({ card, key: `${w}x${h}`, parent: card.parentElement, x: cr.left + scrollX, y: cr.top + scrollY, lightCard });
+        } else {
+          const parent = img.parentElement;
+          if (!parent || [...parent.children].some((c) => c !== img && !(c.tagName === "DIV" && !c.firstChild))) continue;
+          const pi = info.get(parent);
+          if (pi && light(pi.opaqueBg) && imageOpaque(img)) found.set(parent, pi.opaqueBg);
+        }
+      }
+    }
+    const runs = new Map();
+    for (const c of cands) {
+      const k = `${c.key}`;
+      if (!runs.has(k)) runs.set(k, new Map());
+      const byParent = runs.get(k);
+      if (!byParent.has(c.parent)) byParent.set(c.parent, []);
+      byParent.get(c.parent).push(c);
+    }
+    for (const byParent of runs.values()) {
+      for (const [parent, run] of byParent) {
+        if (run.length < 2) continue;
+        const spread = (k) => Math.max(...run.map((c) => c[k])) - Math.min(...run.map((c) => c[k]));
+        const pcs = parent && getComputedStyle(parent);
+        const carousel = pcs && /auto|scroll/.test(pcs.overflowX) && parent.scrollWidth !== parent.clientWidth;
+        if (!(spread("x") > 2 || spread("y") > 2 || !run.some((c) => c.lightCard) || carousel)) continue;
+        for (const c of run) {
+          if (paintsBeneath(c.card)) continue;
+          if (c.lightCard) found.set(c.card, null);
+          else {
+            const pi = c.card.parentElement && info.get(c.card.parentElement);
+            if (pi && light(pi.opaqueBg)) found.set(c.card, pi.opaqueBg);
+          }
+        }
+      }
+    }
+    return found;
+  }
+
+  function paintsBeneath(el) {
+    let n = 0;
+    for (const d of el.querySelectorAll("*")) {
+      if (++n > 60) break;
+      const cs = getComputedStyle(d);
+      if (cs.position !== "static" && parseInt(cs.zIndex, 10) < 0) return true;
+    }
+    return false;
+  }
+
+  function imageOpaque(img) {
+    if (!/^data:image\/jpe?g|\.jpe?g([?#]|$)/i.test(img.currentSrc || img.src)) return false;
+    try {
+      const c = new OffscreenCanvas(8, 8);
+      const g = c.getContext("2d", { willReadFrequently: true });
+      g.drawImage(img, 0, 0, 8, 8);
+      const d = g.getImageData(0, 0, 8, 8).data;
+      for (let i = 3; i < d.length; i += 4) if (d[i] !== 255) return false;
+      return img.complete && img.naturalWidth > 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function finishSwatches(state) {
     const removed = [];
     for (const group of state.swatches.values()) {
@@ -652,6 +756,6 @@
     return replaced ? out.join(", ") : null;
   }
 
-  root.ADMPolicy = { imageVetoed, finishSwatches, rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
+  root.ADMPolicy = { computeImageGrids, imageVetoed, finishSwatches, rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
   if (typeof module !== "undefined") module.exports = root.ADMPolicy;
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -25,7 +25,7 @@ Only parameters and decision logic were taken; the code here is written from scr
 | Page detection: authored themes, style score, area estimate | binary (`PageAppearanceEstimator`) |
 | Text contrast: WCAG 4.5:1, 8-step lightness bisection, 4-corner backdrop vote | binary (`textColorCorrectedForAutomaticDarkMode`) |
 | Per-element filter placement, raised surfaces, 21 site quirks | binary (`adjustStyleInternal`, `axCustomColorModeElementQuirks`) |
-| Dark controls, colour swatches, difference overlays, image veto | binary (`adjustAfterLayout`, `updateImageBackdrop`) |
+| Dark controls, swatches, difference overlays, image veto, image grids | binary (`adjustAfterLayout`, `updateImageBackdrop`, `updateImageGrids`) |
 | Image classifier and inversion matrices | binary (`ImageInversionClassifier::classify`) |
 | Dark shadows kept as depth cues, raised-surface hairlines | binary (`isDepthCueColor`, `strokeSurfaceHairline`) |
 
@@ -173,8 +173,8 @@ and white point (Safari: 0.88, 0.12); logo/icon adaptation and text-contrast cor
 
 ## Tests
 
-Unit tests: `node --test test/`. `test/fixtures/` has a light page, an already-dark page, a page declaring `color-scheme: light dark`
-and a 3,000-element animated page for timing. Serve them over HTTP and open them with the extension:
+Unit tests: `node --test test/`. `test/fixtures/` has light, already-dark, `color-scheme: light dark`, image-grid and difference-overlay
+pages, plus a 3,000-element animated page for timing. Serve them over HTTP and open them with the extension:
 
 ```sh
 uv run python -m http.server 8000 -d test/fixtures   # then http://localhost:8000/light.html
@@ -190,7 +190,7 @@ uv run python -m http.server 8000 -d test/fixtures   # then http://localhost:800
 - SVG background images are rasterised and neutralized per pixel. SVG `<img>` gets a CSS filter that
   approximates the matrix (the HSL hue-rotate becomes the linear CSS one). The "more than 3 hues"
   test runs on pixels, not on the SVG's paint list.
-- Not ported: image-grid container pinning (`updateImageGrids`), whose rules were only partly recovered.
+- Image grids follow the recovered rules, but grid positions are compared in px and "known opaque" means JPEG.
 - `file://` pages were not adapted in testing (cause not determined); http(s) pages work.
 - Canvas is never touched, as in Safari.
 
