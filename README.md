@@ -68,10 +68,12 @@ shadow roots.
 
 ```mermaid
 flowchart TD
-    S[Element + authored computed style] --> Q{color-scheme dark or light only,<br/>preserve quirk, canvas, video, mask?}
+    S[Element + authored computed style] --> Q{color-scheme dark or light only, preserve quirk,<br/>canvas, video, mask, multi-colour swatch group?}
     Q -- yes --> OFF[Filter off for the subtree:<br/>authored colours]
     Q -- no --> BG{Own background}
     BG -- "dark: luminance under 0.375, alpha 0.5+" --> OFF
+    BG -- "dark control that would lose contrast" --> ON
+    BG -- "full-screen difference overlay" --> TR[Background made transparent]
     BG -- "raster image filling the box" --> OFF
     BG -- "dark gradient" --> OFF
     BG -- "light, alpha 0.85+" --> ON[Filter on for the subtree]
@@ -85,7 +87,7 @@ flowchart TD
     M --> T{Text over a recorded<br/>non-root backdrop?}
     T -- yes --> T2[Keep it if authored contrast is under 1.5:1,<br/>else bisect lightness to reach 4.5:1]
     M --> I{Image}
-    I -- "img up to 260x260 CSS px" --> CL[Classifier]
+    I -- "img up to 260x260 px, not on an authored surface" --> CL[Classifier]
     I -- "sprite: tile 2x the box, empty box" --> CL
     I -- "SVG under 0.4 viewport, 3 hues or fewer" --> NZ[Neutralize the SVG's colours]
     CL --> R["SimpleInvert: invert(1)<br/>ColorPreservingInvert: invert(1) hue-rotate(180deg)<br/>Unchanged: leave"]
