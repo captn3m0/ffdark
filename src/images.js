@@ -29,6 +29,23 @@
     return loads.get(url);
   }
 
+  // Pixel work runs one image at a time and hands the thread back after a few milliseconds.
+  let queue = Promise.resolve();
+  let sliceStart = 0;
+
+  function turn() {
+    const next = queue.then(async () => {
+      const t = performance.now();
+      if (t - sliceStart > 50) sliceStart = t;
+      else if (t - sliceStart > 6) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        sliceStart = performance.now();
+      }
+    });
+    queue = next;
+    return next;
+  }
+
   function size(img, fallback) {
     const w = img.naturalWidth || (fallback && fallback.width) || 300;
     const h = img.naturalHeight || (fallback && fallback.height) || 150;
@@ -77,6 +94,7 @@
     if (results.has(key)) return results.get(key);
     const job = (async () => {
       const img = element && element.complete && element.naturalWidth ? element : await load(url);
+      await turn();
       const nat = size(img, fallback);
       const px = pixels(img, nat, rect, K.SAMPLE_SIDE);
       return {
@@ -97,6 +115,7 @@
     if (outputs.has(key)) return outputs.get(key);
     const job = (async () => {
       const img = await load(url);
+      await turn();
       const nat = size(img);
       const scale = svg ? Math.min(4, Math.max(1, (wanted || 1) * dpr)) : 1;
       const w = Math.round(nat.width * scale);

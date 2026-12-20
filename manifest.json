@@ -16,7 +16,7 @@
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["src/color.js", "src/classify.js", "src/detect.js", "src/policy.js", "src/images.js", "src/content.js"],
+      "js": ["src/color.js", "src/classify.js", "src/detect.js", "src/policy.js", "src/pseudo.js", "src/images.js", "src/content.js"],
       "run_at": "document_start",
       "all_frames": true,
       "match_about_blank": true

@@ -1,0 +1,11 @@
+<!DOCTYPE html><html><head><meta charset=utf-8><title>transition</title>
+<style>body{background:#fff;color:#222} a{color:#0645ad} .box{background:#eeeeee;padding:8px;color:#444} a{transition:color .3s} .box{transition:background-color .3s}</style></head>
+<body><div id="w"><a id="a" href="#">link</a><div class="box" id="b">box</div></div>
+<script>
+window.__t = {log: []};
+var snap = function(){ return [getComputedStyle(document.getElementById('a')).color, getComputedStyle(document.getElementById('b')).backgroundColor, getComputedStyle(document.getElementById('b')).color].join(' | '); };
+setTimeout(function(){ window.__t.before = snap(); document.getElementById('w').className = 'x'; }, 1500);
+[1650, 1700, 1800, 2000].forEach(function(t){ setTimeout(function(){ window.__t.log.push(t + ': ' + snap()); }, t); });
+setTimeout(function(){ document.getElementById('w').className = 'y'; }, 2600);
+setTimeout(function(){ window.__t.final = snap(); }, 3600);
+</script></body></html>

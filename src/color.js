@@ -70,12 +70,17 @@
   }
 
   const cache = new Map();
+  let current = null;
   function neutralize(c, a = DEFAULTS.strength, b = DEFAULTS.whitePoint) {
-    const key = `${a},${b}`;
-    let m = cache.get(key);
-    if (!m) cache.set(key, (m = neutralizeMatrix(a, b)));
-    const safe = c.map((v) => (Number.isNaN(v) ? 0 : v));
-    return applyMatrix(m, hueRotate(safe, 0.5)).map(clamp01);
+    if (!current || current.a !== a || current.b !== b) {
+      const key = `${a},${b}`;
+      current = cache.get(key);
+      if (!current) cache.set(key, (current = { a, b, m: neutralizeMatrix(a, b), memo: new WeakMap() }));
+    }
+    if (!Object.isFrozen(c)) return applyMatrix(current.m, hueRotate(c.map((v) => (Number.isNaN(v) ? 0 : v)), 0.5)).map(clamp01);
+    let out = current.memo.get(c);
+    if (!out) current.memo.set(c, (out = Object.freeze(applyMatrix(current.m, hueRotate(c.map((v) => (Number.isNaN(v) ? 0 : v)), 0.5)).map(clamp01))));
+    return out;
   }
 
   const COLOR_SRC = "(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\\([^()]*\\)|#[0-9a-fA-F]{3,8}\\b";
@@ -183,8 +188,20 @@
     return [...rgb.map(clamp01), clamp01(alpha)];
   }
 
+  // Computed styles repeat a handful of colour strings, so parsed results are shared (and frozen).
+  const parsed = new Map();
   function parse(str) {
     if (!str) return null;
+    let c = parsed.get(str);
+    if (c === undefined) {
+      if (parsed.size >= 4096) parsed.clear();
+      c = parseText(str);
+      parsed.set(str, c && Object.freeze(c));
+    }
+    return c;
+  }
+
+  function parseText(str) {
     const s = String(str).trim().toLowerCase();
     if (s === "transparent") return [0, 0, 0, 0];
     const m = s.match(/^#([0-9a-f]{3,8})$/);
@@ -199,7 +216,15 @@
     return f ? parseFn(f[1], f[2]) : null;
   }
 
+  const formatted = new WeakMap();
   function format(c) {
+    if (!Object.isFrozen(c)) return formatText(c);
+    let text = formatted.get(c);
+    if (text === undefined) formatted.set(c, (text = formatText(c)));
+    return text;
+  }
+
+  function formatText(c) {
     const b = (v) => Math.round(clamp01(v) * 255);
     const a = Math.round(clamp01(c[3]) * 1000) / 1000;
     return a >= 1 ? `rgb(${b(c[0])}, ${b(c[1])}, ${b(c[2])})` : `rgba(${b(c[0])}, ${b(c[1])}, ${b(c[2])}, ${a})`;

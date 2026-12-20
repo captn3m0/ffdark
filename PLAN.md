@@ -58,6 +58,49 @@ Status of the follow-up work after the initial port. Each item lists what was me
 - `getComputedStyle` privacy: documented, not shipped. Returning authored values needs the
   override sheets switched off around each read, measured at ~14 ms per read on a 4,000-element page.
 
+## 6. Performance: done
+
+Profiled with the Gecko profiler in headless Firefox 162 (harness in `re-notes/tools/perf/`, kept out of git).
+
+- **Quadratic dirty-root filter.** `roots.some((o) => o.contains(n))` over every parser-added node was 73 s of an
+  83 s load on a 20,000-element page. It is now an ancestor walk against the dirty set.
+- **One selector bucket.** Every `[data-adm="N"]` rule sat in the same attribute bucket, so each element tested every
+  rule and the page's own restyles slowed with the sheet. The block id is now part of the attribute name.
+- **Repeated full passes.** A static page got three, and every new `<style>` or body class change another. Now the
+  first pass over the whole body is the complete one, a new sheet redoes only what its selectors match (or its
+  shadow host), and passes are budgeted: about half the main thread while parsing, a tenth afterwards.
+- **Two whole-document restyles per small change**, ten times a second on any page with a script animation. Inline
+  style changes are compared by meaning; pure moves and fades wait until the animation is quiet.
+- **Transitions corrupted the reads** (found on the way, not a speed issue). Switching the sheet started the page's
+  own colour transitions, so passes read half-way colours and elements flipped back to light. Transitions now have
+  zero duration around the switch, and the switch is undone in a microtask so one task pays for one restyle.
+- **Per element.** Each computed-style property is read once through named accessors, `::before`/`::after` are read
+  only where a rule with `content` matches (with a sampled audit), paint-order comparisons and colours are memoised.
+- **Images.** The classifier computes each statistic on demand (same decisions, golden test), pixel work runs in
+  slices, a loaded image no longer causes an element pass, and the grid opacity probe is cached per image.
+
+Busy main-thread time in ms, profiler on (i7-8550U):
+
+| Scenario | No extension | Before | After |
+|---|---|---|---|
+| Load, 5,000 elements | 256 | 2,200 | 764 |
+| Load, 20,000 elements | 569 | 83,391 | 2,538 |
+| Load, `perf.html` (4,000 flat rows) | 1,276 | 7,806 | 1,868 |
+| Load, 5,000 elements + 240 thumbnails | 610 | 6,189 | 3,136 |
+| 8 s, body class toggled every 0.5 s | 432 | 7,538 | 1,129 |
+| 8 s, a new `<style>` every 0.3 s | 545 | 7,440 | 730 |
+| 8 s, one card's class every 50 ms | 742 | 3,205 | 1,009 |
+| 8 s, typing into an editable box | 1,214 | 2,729 | 1,806 |
+
+- Frames painted in 6 s by a page that restyles 6,000 elements every 100 ms, with 30 / 1,000 / 4,000 rules in the
+  sheet: 313 / 170 / 21 before, 332 / 278 / 284 after (no extension: about 300).
+- Wikipedia's "Firefox" article (13,989 elements): 17 passes, 10 of them full, 32 s in passes before; two or three
+  full passes of about 1 s each after.
+- Unchanged output was checked element by element (every computed colour) on all fixtures, a 20,000-element page,
+  dynamic pages and two live sites. The only differences are where the old build mis-read transitions, and the
+  per-session canvas noise in replaced images.
+- Still open: a complete pass is one task of about 40 µs per element (80 µs under heavy CSS).
+
 ## Verification
 
 - `node --test test/`, plus every fixture over HTTP in headless Firefox (Marionette driver in

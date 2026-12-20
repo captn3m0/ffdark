@@ -48,3 +48,15 @@ test("matrices match CSS invert and invert+hue-rotate", () => {
   K.applyColorMatrix(p2, K.matrixFor(K.COLOR_PRESERVING_INVERT));
   assert.deepStrictEqual([...p2.slice(0, 3)], [0, 0, 0]);
 });
+
+// Outcomes of the classifier as first ported, for a fixed synthetic corpus: later rewrites must not change a decision.
+const GOLDEN = "000000000000010200000000200000000222000000010000000001000000000000000000000000000000020000000022000000002200000002200000" +
+  "000100000000000200000000200000000020200000002000000001000000000000000000010000000000000000000002000000010000000000000000" +
+  "000000000000002000000000000000000000000000000200000000200000000220000000000000000000000000000000000000000200000000000000" +
+  "000022000000010000000000000000000102000000000000000000200000000122000000000000000001220000000020000000000000000000200000";
+
+test("classifier decisions match the reference outcomes", () => {
+  const { corpus } = require("./helpers/corpus.js");
+  const got = corpus(GOLDEN.length).map((im) => K.classifyPixels(im.data, im.w, im.h)).join("");
+  assert.equal(got, GOLDEN);
+});

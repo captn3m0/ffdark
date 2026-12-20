@@ -66,7 +66,8 @@
         return false;
       }
     }).join(", ");
-    return { force: safe(force), preserve: safe(preserve) };
+    const names = preserve.every((sel) => /^[a-z][a-z0-9-]*$/.test(sel)) ? new Set(preserve) : null;
+    return { force: safe(force), preserve: safe(preserve), preserveTags: names };
   }
 
   const matches = (el, sel) => {
@@ -92,9 +93,13 @@
     return out.filter(Boolean);
   }
 
+  const NO_LAYERS = Object.freeze([]);
+  const TRANSPARENT = Object.freeze([0, 0, 0, 0]);
+
   function layers(cs) {
-    if (!cs.backgroundImage || cs.backgroundImage === "none") return [];
-    const images = splitTop(cs.backgroundImage);
+    const value = cs.backgroundImage;
+    if (!value || value === "none") return NO_LAYERS;
+    const images = splitTop(value);
     const sizes = splitTop(cs.backgroundSize || "auto");
     const repeats = splitTop(cs.backgroundRepeat || "repeat");
     return images.map((img, i) => {
@@ -144,13 +149,13 @@
   }
 
   // A non-inset dark shadow (luminance <= 0.22) marks a raised surface.
-  function hasElevationSignal(cs, C) {
-    for (const s of shadowParts(cs.boxShadow)) {
+  function hasElevationSignal(shadows, filter, C) {
+    for (const s of shadows) {
       if (s.inset || !s.color) continue;
       const [x = 0, y = 0, blur = 0] = s.lengths;
       if ((x || y || blur) && C.luminance(C.parse(s.color)) <= DEPTH_CUE) return true;
     }
-    const drop = /drop-shadow\(([^()]*(\([^()]*\))?[^()]*)\)/.exec(cs.filter || "");
+    const drop = filter === "none" ? null : /drop-shadow\(([^()]*(\([^()]*\))?[^()]*)\)/.exec(filter);
     if (drop) {
       const c = C.parse((drop[1].match(colorRe("")) || [""])[0]);
       if (c && C.luminance(c) <= DEPTH_CUE) return true;
@@ -159,7 +164,22 @@
   }
 
   const FORM_TAGS = new Set(["INPUT", "BUTTON", "SELECT", "TEXTAREA"]);
-  const positioned = (cs) => /^(absolute|fixed|sticky)$/.test(cs.position);
+  const SVG_COLORS = [["fill", "authFill", "paintFill"], ["stroke", "authStroke", "paintStroke"]];
+  const NORMAL_SCHEME = { colorScheme: "normal" };
+  const scheme = { colorScheme: "normal" };
+
+  function setColor(decls, prop, value, N, C) {
+    const c = C.parse(value);
+    if (c && c[3] > 0) decls[prop] = C.format(N(c));
+  }
+
+  function borderColors(cs, decls, N, C) {
+    if (cs.borderStyle === "none") return;
+    if (cs.borderTopStyle !== "none" && parseFloat(cs.borderTopWidth)) setColor(decls, "border-top-color", cs.borderTopColor, N, C);
+    if (cs.borderRightStyle !== "none" && parseFloat(cs.borderRightWidth)) setColor(decls, "border-right-color", cs.borderRightColor, N, C);
+    if (cs.borderBottomStyle !== "none" && parseFloat(cs.borderBottomWidth)) setColor(decls, "border-bottom-color", cs.borderBottomColor, N, C);
+    if (cs.borderLeftStyle !== "none" && parseFloat(cs.borderLeftWidth)) setColor(decls, "border-left-color", cs.borderLeftColor, N, C);
+  }
 
   function colorfulSvg(svg, C) {
     const seen = new Set();
@@ -185,9 +205,11 @@
     return !!fill && fill[3] >= 1 && (w === "100%" || first.getBoundingClientRect().width >= r.width - 1);
   }
 
-  function docRect(el) {
-    const b = el.getBoundingClientRect();
-    return { x1: b.left + scrollX, y1: b.top + scrollY, x2: b.right + scrollX, y2: b.bottom + scrollY };
+  function docRect(el, box) {
+    const b = box || el.getBoundingClientRect();
+    const sx = scrollX;
+    const sy = scrollY;
+    return { x1: b.left + sx, y1: b.top + sy, x2: b.right + sx, y2: b.bottom + sy };
   }
 
   function composedParent(n) {
@@ -197,7 +219,7 @@
   function precedes(a, b) {
     if (a === b) return false;
     const pos = a.compareDocumentPosition(b);
-    if (!(pos & Node.DOCUMENT_POSITION_DISCONNECTED)) return !!(pos & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (!(pos & 1)) return !!(pos & 4);
     for (let n = composedParent(b); n; n = composedParent(n)) if (n === a) return true;
     return false;
   }
@@ -231,8 +253,14 @@
       removeSet: null,
       backdrops: new Map(),
       bands: new Map(),
+      dead: 0,
+      sweepAt: 2048,
+      epoch: 0,
       paint: new WeakMap(),
       pendingText: [],
+      normalOptOut: root.ADMDetect.elementOptOut(NORMAL_SCHEME, root.ADMDetect.metaScheme(doc), systemDark),
+      root: doc.documentElement,
+      body: doc.body,
       settings,
     };
   }
@@ -245,28 +273,36 @@
   }
 
   // Port of adjustStyleInternal: the filter is inherited, dropped on dark surfaces, re-set on light ones.
-  function adjustElement(el, cs, pctx, state, C) {
+  function adjustElement(el, cs, pctx, state, C, textNode) {
     const S = state.settings;
     const ctx = { ...pctx };
     const decls = {};
     const tag = el.tagName;
     const svg = el.namespaceURI === SVGNS;
-    const isRoot = el === document.documentElement;
-    const isBody = el === document.body;
+    const isRoot = el === state.root;
+    const isBody = el === state.body;
     const N = (c, b = ctx.b) => C.neutralize(c, S.strength, b);
     ctx.forced = false;
-    stackingInfo(el, cs, pctx, ctx, isRoot, state);
-    ctx.elevated = hasElevationSignal(cs, C);
-    ctx.positioned = positioned(cs);
+    const position = cs.position;
+    const filter = cs.filter || "none";
+    const blend = cs.mixBlendMode;
+    const opacity = parseFloat(cs.opacity);
+    const boxShadows = shadowParts(cs.boxShadow);
+    let box = null;
+    stackingInfo(el, cs, pctx, ctx, isRoot, state, position, opacity, filter, blend);
+    ctx.elevated = hasElevationSignal(boxShadows, filter, C);
+    ctx.positioned = position === "absolute" || position === "fixed" || position === "sticky";
 
     const ls = layers(cs);
-    const bg = C.parse(cs.backgroundColor) || [0, 0, 0, 0];
+    const bg = C.parse(cs.backgroundColor) || TRANSPARENT;
     const clipText = /text/.test(cs.backgroundClip || "");
-    const optOut = root.ADMDetect.elementOptOut(cs, state.meta, state.systemDark) || (tag === "INPUT" && el.type === "color");
+    scheme.colorScheme = cs.colorScheme;
+    const schemeOptOut = scheme.colorScheme === "normal" ? state.normalOptOut : root.ADMDetect.elementOptOut(scheme, state.meta, state.systemDark);
+    const optOut = schemeOptOut || (tag === "INPUT" && el.type === "color");
 
     if (optOut) {
       ctx.filtered = false;
-    } else if (pctx.preserve || matches(el, state.quirks.preserve)) {
+    } else if (pctx.preserve || (state.quirks.preserveTags ? state.quirks.preserveTags.has(el.localName) : matches(el, state.quirks.preserve))) {
       ctx.filtered = false;
       ctx.preserve = true;
     } else if (tag === "CANVAS" || tag === "VIDEO" || (svg && el.localName === "mask")) {
@@ -277,7 +313,7 @@
       if (!isRoot) {
         if (rasterFillsBox(ls)) (ctx.filtered = false), (decided = true);
         else if (bg[3] > 0 || hasImage) {
-          const r = el.getBoundingClientRect();
+          const r = box || (box = el.getBoundingClientRect());
           if ((r.width > 0 && r.width < 8) || (r.height > 0 && r.height < 8)) decided = true;
         }
       }
@@ -298,52 +334,51 @@
       if (colorfulSvg(el, C) || svgWithOpaqueBackdrop(el, C)) ctx.filtered = false;
     }
     if (state.removeSet && state.removeSet.has(el)) ctx.filtered = false;
-    else collectSwatch(el, cs, ls, bg, tag, state);
+    else if (state.swatches && bg[3] === 1 && !ls.length) collectSwatch(el, cs, tag, state, filter, bg);
     if (!optOut && !ctx.preserve && matches(el, state.quirks.force)) (ctx.filtered = true), (ctx.forced = true);
-    ctx.ownOpaqueBg = bg[3] >= 0.85 && !ls.some((l) => l.url) ? bg : null;
+    ctx.ownOpaqueBg = bg[3] >= 0.85 && !(ls.length && ls.some((l) => l.url)) ? bg : null;
     ctx.opaqueBg = ctx.ownOpaqueBg || pctx.opaqueBg;
     ctx.filteredBefore = ctx.filtered;
     const container = state.containers && state.containers.has(el);
     ctx.inContainer = pctx.inContainer || container;
     if (container) ctx.filtered = false;
-    const overlay = differenceOverlay(el, cs, ls, bg, C);
+    const overlay = blend === "difference" && position === "fixed" && differenceOverlay(el, cs, ls, bg, C, filter);
 
     if (ctx.filtered && ctx.elevated && (ctx.positioned || pctx.positioned || !FORM_TAGS.has(tag))) {
-      const rect = docRect(el);
+      const rect = docRect(el, box || (box = el.getBoundingClientRect()));
       if (rect.x2 - rect.x1 >= 1 && rect.y2 - rect.y1 >= 1) {
         state.elevated.set(el, rect);
         let hits = 0;
         for (const [other, r] of state.elevated) {
-          if (other === el || !other.isConnected || !precedes(other, el)) continue;
-          if (r.x1 < rect.x2 && rect.x1 < r.x2 && r.y1 < rect.y2 && rect.y1 < r.y2) hits++;
+          if (other === el || !(r.x1 < rect.x2 && rect.x1 < r.x2 && r.y1 < rect.y2 && rect.y1 < r.y2)) continue;
+          if (!other.isConnected) state.elevated.delete(other);
+          else if (precedes(other, el)) hits++;
         }
         ctx.b = Math.min(S.whitePoint + Math.min(1 + hits, 2) * SURFACE_STEP, SURFACE_MAX);
       }
-    } else state.elevated.delete(el);
+    } else if (state.elevated.size) state.elevated.delete(el);
 
     const pinned = container ? state.containers.get(el) : null;
     const paintBg = pinned || (ctx.filtered && bg[3] > 0 ? N(bg) : bg);
+    const color = cs.color;
     if (ctx.filtered) {
       if (bg[3] > 0) decls["background-color"] = C.format(paintBg);
-      if (ls.some((l) => l.gradient)) {
+      if (ls.length && ls.some((l) => l.gradient)) {
         decls["background-image"] = splitTop(cs.backgroundImage).map((img) => (/gradient\(/.test(img) ? C.mapColors(img, (c) => N(c)) : img)).join(", ");
       }
-      for (const side of ["top", "right", "bottom", "left"]) {
-        if (cs.getPropertyValue(`border-${side}-style`) === "none" || !parseFloat(cs.getPropertyValue(`border-${side}-width`))) continue;
-        const c = C.parse(cs.getPropertyValue(`border-${side}-color`));
-        if (c && c[3] > 0) decls[`border-${side}-color`] = C.format(N(c));
-      }
-      for (const prop of ["text-decoration-color", "column-rule-color", "text-emphasis-color", "-webkit-text-stroke-color"]) {
-        const c = C.parse(cs.getPropertyValue(prop));
-        if (c && c[3] > 0 && cs.getPropertyValue(prop) !== cs.color) decls[prop] = C.format(N(c));
-      }
-      if (cs.textShadow && cs.textShadow !== "none") decls["text-shadow"] = C.mapColors(cs.textShadow, (c) => N(c));
-      if (S.neutralizeBlendModes !== false && cs.mixBlendMode && cs.mixBlendMode !== "normal") decls["mix-blend-mode"] = "normal";
+      borderColors(cs, decls, N, C);
+      let paint = cs.textDecorationColor;
+      if (paint !== color) setColor(decls, "text-decoration-color", paint, N, C);
+      if ((paint = cs.columnRuleColor) !== color) setColor(decls, "column-rule-color", paint, N, C);
+      if ((paint = cs.textEmphasisColor) !== color) setColor(decls, "text-emphasis-color", paint, N, C);
+      if ((paint = cs.webkitTextStrokeColor) !== color) setColor(decls, "-webkit-text-stroke-color", paint, N, C);
+      const textShadow = cs.textShadow;
+      if (textShadow && textShadow !== "none") decls["text-shadow"] = C.mapColors(textShadow, (c) => N(c));
+      if (S.neutralizeBlendModes !== false && blend && blend !== "normal") decls["mix-blend-mode"] = "normal";
       if (svg) {
-        for (const prop of ["stop-color", "flood-color", "lighting-color"]) {
-          const c = C.parse(cs.getPropertyValue(prop));
-          if (c && c[3] > 0) decls[prop] = C.format(N(c));
-        }
+        setColor(decls, "stop-color", cs.stopColor, N, C);
+        setColor(decls, "flood-color", cs.floodColor, N, C);
+        setColor(decls, "lighting-color", cs.lightingColor, N, C);
       }
     }
     if (overlay) decls["background-color"] = "transparent";
@@ -352,7 +387,7 @@
       const c = C.parse(cs.outlineColor);
       if (c && (ctx.filtered || pctx.filtered)) decls["outline-color"] = C.format(N(c, ctx.filtered ? ctx.b : pctx.b));
     }
-    const shadows = shadowParts(cs.boxShadow);
+    const shadows = boxShadows;
     const raised = ctx.filtered && paintBg[3] >= 1 && (ctx.elevated || pctx.elevated) && (ctx.positioned || pctx.positioned || !FORM_TAGS.has(tag));
     if ((ctx.filtered && shadows.length) || raised) {
       const out = shadows.map((s) => {
@@ -369,31 +404,34 @@
       if (out.length) decls["box-shadow"] = out.join(", ");
     }
 
-    let own = recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, isRoot || isBody, N, C);
-    if (/^(IMG|CANVAS|VIDEO)$/.test(tag) || (tag === "INPUT" && el.type === "image")) own = { c0: null, c1: null, flag0: true, flag1: false };
+    let own = recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, isRoot || isBody, N, C, opacity);
+    if (tag === "IMG" || tag === "CANVAS" || tag === "VIDEO" || (tag === "INPUT" && el.type === "image")) own = { c0: null, c1: null, flag0: true, flag1: false };
     if (own && own.flag1 === undefined) own.flag1 = !own.flag0 && ctx.filtered;
     if (own && pinned) own.c1 = null;
-    setBackdrop(state, el, own ? { ...own, rect: docRect(el), el } : null);
+    setBackdrop(state, el, own ? { ...own, rect: docRect(el, box), el } : null);
     ctx.backdrop = own || pctx.backdrop;
 
-    const authColor = C.parse(cs.color);
+    const authColor = C.parse(color);
     if (authColor) {
       const paint = ctx.filtered ? N(authColor) : authColor;
-      if (S.adjustTextLegibility !== false && hasDirectText(el)) state.pendingText.push({ el, authColor, paint, decls, ctx });
+      const text = S.adjustTextLegibility === false ? null : textNode === undefined ? directText(el) : textNode;
+      if (text) state.pendingText.push({ el, text, authColor, paint, decls, ctx });
       emitIfChanged(decls, "color", authColor, paint, pctx.paintColor);
       ctx.authColor = authColor;
       ctx.paintColor = paint;
-      const fillValue = cs.getPropertyValue("-webkit-text-fill-color");
-      const fillText = C.parse(fillValue);
-      if (fillText && fillValue !== cs.color && fillText[3] > 0) decls["-webkit-text-fill-color"] = C.format(ctx.filtered ? N(fillText) : fillText);
+      const fillValue = cs.webkitTextFillColor;
+      if (fillValue !== color) {
+        const fillText = C.parse(fillValue);
+        if (fillText && fillText[3] > 0) decls["-webkit-text-fill-color"] = C.format(ctx.filtered ? N(fillText) : fillText);
+      }
     }
     if (svg) {
-      for (const [prop, ak, pk] of [["fill", "authFill", "paintFill"], ["stroke", "authStroke", "paintStroke"]]) {
-        const v = cs.getPropertyValue(prop);
+      for (const [prop, ak, pk] of SVG_COLORS) {
+        const v = cs[prop];
         const c = C.parse((v.match(colorRe("")) || [""])[0]);
         if (!c) continue;
         let paint = ctx.filtered ? N(c) : c;
-        if (v === cs.color && ctx.paintColor) paint = ctx.paintColor;
+        if (v === color && ctx.paintColor) paint = ctx.paintColor;
         if (!C.parse(v)) {
           if (ctx.filtered) decls[prop] = C.mapColors(v, () => paint);
         } else emitIfChanged(decls, prop, c, paint, pctx[pk]);
@@ -411,11 +449,20 @@
     if (S.adjustImages !== false && (tag === "IMG" || (tag === "INPUT" && el.type === "image"))) {
       const url = el.currentSrc || el.src;
       if (url && !/^blob:/.test(url)) image = { kind: "content", url, forced: ctx.forced, filtered: ctx.filtered };
-    } else if (S.adjustImages !== false && ctx.filtered && !ctx.preserve) {
+    } else if (S.adjustImages !== false && ctx.filtered && !ctx.preserve && ls.length) {
       const layer = ls.find((l) => l.url);
       if (layer) image = { kind: "background", url: new URL(layer.url, document.baseURI).href, layer, forced: ctx.forced, svg: isSvgUrl(layer.url) };
     }
+    ctx.plain = bg[3] === 0 && !ls.length && !ctx.elevated;
     return { decls, ctx, image };
+  }
+
+  function imageJob(el, ctx, state) {
+    if (state.settings.adjustImages === false) return null;
+    const old = state.backdrops.get(el);
+    if (old) setBackdrop(state, el, { c0: old.c0, c1: old.c1, flag0: old.flag0, flag1: old.flag1, rect: docRect(el), el });
+    const url = el.currentSrc || el.src;
+    return url && !/^blob:/.test(url) ? { kind: "content", url, forced: ctx.forced, filtered: ctx.filtered } : null;
   }
 
   // Safari samples the first line box's corners; three of four must hit the same backdrop.
@@ -423,31 +470,60 @@
 
   function setBackdrop(state, el, entry) {
     const old = state.backdrops.get(el);
-    if (old) old.dead = true;
-    if (!entry) return state.backdrops.delete(el);
+    if (old) (old.dead = true), state.dead++;
+    if (!entry) {
+      if (old) state.backdrops.delete(el);
+      return;
+    }
     state.backdrops.set(el, entry);
-    for (let b = Math.floor(entry.rect.y1 / BAND); b <= Math.floor(entry.rect.y2 / BAND); b++) {
-      if (!state.bands.has(b)) state.bands.set(b, []);
-      state.bands.get(b).push(entry);
+    for (let b = Math.floor(entry.rect.y1 / BAND), last = Math.floor(entry.rect.y2 / BAND); b <= last; b++) {
+      const band = state.bands.get(b);
+      if (band) band.push(entry);
+      else state.bands.set(b, [entry]);
     }
   }
 
+  // Replaced and removed elements leave dead entries behind; drop them once they outnumber the live ones.
+  function sweep(state) {
+    if (state.backdrops.size + state.elevated.size > state.sweepAt) {
+      for (const [el, entry] of state.backdrops) if (!el.isConnected) (entry.dead = true), state.dead++, state.backdrops.delete(el);
+      for (const el of state.elevated.keys()) if (!el.isConnected) state.elevated.delete(el);
+      state.sweepAt = Math.max(2048, 2 * (state.backdrops.size + state.elevated.size));
+    }
+    if (state.dead < 512 || state.dead < state.backdrops.size) return;
+    for (const [key, band] of state.bands) {
+      let n = 0;
+      for (let i = 0; i < band.length; i++) if (!band[i].dead) band[n++] = band[i];
+      band.length = n;
+      if (!n) state.bands.delete(key);
+    }
+    state.dead = 0;
+  }
+
   // CSS painting order: stacking contexts, then layers (negative z, blocks, floats, inline, z auto/0, positive z).
-  function stackingInfo(el, cs, pctx, ctx, isRoot, state) {
-    const z = cs.zIndex === "auto" ? null : parseInt(cs.zIndex, 10) || 0;
-    const positioned = cs.position !== "static";
-    const flexItem = /flex|grid/.test(pctx.display || "");
-    const set = (v) => v && v !== "none";
-    const sc = isRoot || (positioned && z !== null) || /fixed|sticky/.test(cs.position) || (flexItem && z !== null) ||
-      parseFloat(cs.opacity) < 1 || set(cs.transform) || set(cs.filter) || set(cs.perspective) || set(cs.clipPath) ||
-      set(cs.maskImage) || cs.isolation === "isolate" || (cs.mixBlendMode && cs.mixBlendMode !== "normal") ||
+  const isSet = (v) => v && v !== "none";
+
+  function stackingInfo(el, cs, pctx, ctx, isRoot, state, position, opacity, filter, blend) {
+    const zIndex = cs.zIndex;
+    const display = cs.display;
+    const z = zIndex === "auto" ? null : parseInt(zIndex, 10) || 0;
+    const positioned = position !== "static";
+    const sc = isRoot || (positioned && z !== null) || position === "fixed" || position === "sticky" || (pctx.flexLike && z !== null) ||
+      opacity < 1 || isSet(cs.transform) || isSet(filter) || isSet(cs.perspective) || isSet(cs.clipPath) ||
+      isSet(cs.maskImage) || cs.isolation === "isolate" || (blend && blend !== "normal") ||
       /paint|layout|strict|content/.test(cs.contain || "") || /transform|opacity|filter|z-index/.test(cs.willChange || "");
     const atomic = sc || positioned;
-    const rank = atomic ? (z !== null && z < 0 ? 0 : z > 0 ? 5 : 4) : cs.float !== "none" ? 2 : /^inline/.test(cs.display) ? 3 : 1;
-    state.paint.set(el, { painter: isRoot ? null : atomic ? pctx.realSC : pctx.paintRoot, rank, z: z || 0, atomic });
+    const rank = atomic ? (z !== null && z < 0 ? 0 : z > 0 ? 5 : 4) : cs.float !== "none" ? 2 : /^inline/.test(display) ? 3 : 1;
+    const painter = isRoot ? null : atomic ? pctx.realSC : pctx.paintRoot;
+    const old = state.paint.get(el);
+    if (!old || old.painter !== painter || old.rank !== rank || old.z !== (z || 0) || old.atomic !== atomic) {
+      state.paint.set(el, { painter, rank, z: z || 0, atomic });
+      if (old) state.epoch++;
+    }
     ctx.realSC = sc ? el : pctx.realSC;
     ctx.paintRoot = atomic ? el : pctx.paintRoot;
-    ctx.display = cs.display;
+    ctx.display = display;
+    ctx.flexLike = /flex|grid/.test(display || "");
   }
 
   function paintChain(el, state) {
@@ -460,14 +536,23 @@
     return out;
   }
 
-  function paintsBefore(a, b, state, bIsText) {
+  function chainOf(x, state, chains) {
+    let c = chains.get(x);
+    if (!c) {
+      const list = paintChain(x, state);
+      chains.set(x, (c = { list, set: new Set(list) }));
+    }
+    return c;
+  }
+
+  function paintsBefore(a, b, state, bIsText, chains) {
     if (a === b) return true;
     const pa0 = state.paint.get(a);
     const pb0 = state.paint.get(b);
     if (!pa0 || !pb0) return precedes(a, b);
-    const ca = paintChain(a, state);
-    const cb = paintChain(b, state);
-    const inB = new Set(cb);
+    const ca = chainOf(a, state, chains).list;
+    const cb = chainOf(b, state, chains).list;
+    const inB = chainOf(b, state, chains).set;
     const ia = ca.findIndex((x) => inB.has(x));
     if (ia < 0) return precedes(a, b);
     const S = ca[ia];
@@ -487,15 +572,15 @@
     return pa === pb || precedes(pa, pb);
   }
 
-  function hasDirectText(el) {
-    for (const n of el.childNodes) if (n.nodeType === 3 && /\S/.test(n.data)) return true;
-    return false;
+  function directText(el) {
+    for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3 && /\S/.test(n.data)) return n;
+    return null;
   }
 
   // Like Safari, text backdrops are resolved after every backdrop of the pass has been recorded.
   function finishText(state, C) {
     for (const t of state.pendingText) {
-      const bd = textBackdrop(t.el, state, C);
+      const bd = textBackdrop(t.el, t.text, state, C);
       if (!bd) continue;
       const fixed = C.correctTextColor(t.paint, t.authColor, bd);
       if (C.format(fixed) === C.format(t.paint)) continue;
@@ -505,15 +590,8 @@
     state.pendingText = [];
   }
 
-  function textBackdrop(el, state, C) {
-    let text = null;
-    for (const n of el.childNodes) {
-      if (n.nodeType === 3 && /\S/.test(n.data)) {
-        text = n;
-        break;
-      }
-    }
-    if (!text || !state.backdrops.size) return null;
+  function textBackdrop(el, text, state, C) {
+    if (!state.backdrops.size) return null;
     const range = state.range || (state.range = document.createRange());
     range.selectNodeContents(text);
     const r = range.getClientRects()[0];
@@ -522,28 +600,60 @@
   }
 
   function dominantBackdrop(r, el, state, C, excludeSelf) {
-    let x1 = r.left + scrollX, y1 = r.top + scrollY, x2 = r.right + scrollX, y2 = r.bottom + scrollY;
+    const sx = scrollX;
+    const sy = scrollY;
+    let x1 = r.left + sx, y1 = r.top + sy, x2 = r.right + sx, y2 = r.bottom + sy;
     if (x2 - x1 > 4 && y2 - y1 > 4) (x1 += 2), (y1 += 2), (x2 -= 2), (y2 -= 2);
-    const votes = new Map();
-    for (const [px, py] of [[x1, y1], [x2, y1], [x1, y2], [x2, y2]]) {
+    // Paint order only changes when an element is restyled, so comparisons are shared until then.
+    if (state.cacheEpoch !== state.epoch) (state.chains = new Map()), (state.order = new Map()), (state.cacheEpoch = state.epoch);
+    const chains = state.chains;
+    const under = new Map();
+    const keys = [];
+    const picks = [];
+    const counts = [];
+    let row = NaN;
+    let near = NO_LAYERS;
+    for (let corner = 0; corner < 4; corner++) {
+      const px = corner & 1 ? x2 : x1;
+      const py = corner < 2 ? y1 : y2;
+      if (Math.floor(py / BAND) !== row) {
+        row = Math.floor(py / BAND);
+        near = (state.bands.get(row) || NO_LAYERS).filter((e) => !(e.dead || e.rect.x2 < x1 || e.rect.x1 > x2 || e.rect.y2 < y1 || e.rect.y1 > y2));
+      }
       let best = null;
-      for (const e of state.bands.get(Math.floor(py / BAND)) || []) {
+      for (const e of near) {
         const b = e.rect;
         if (e.dead || px < b.x1 || px > b.x2 || py < b.y1 || py > b.y2) continue;
         const other = e.el;
-        if (!other.isConnected || (excludeSelf && other === el) || !paintsBefore(other, el, state, !excludeSelf)) continue;
-        if (!best || paintsBefore(best[0], other, state, false)) best = [other, e];
+        let below = under.get(other);
+        if (below === undefined) {
+          if (!other.isConnected) {
+            (e.dead = true), state.dead++, state.backdrops.delete(other);
+            continue;
+          }
+          below = !(excludeSelf && other === el) && paintsBefore(other, el, state, !excludeSelf, chains);
+          under.set(other, below);
+        }
+        if (!below) continue;
+        if (!best || ordered(best.el, other, state, chains)) best = e;
       }
-      if (!best || !(best[1].c0 || best[1].flag0)) continue;
-      const e = best[1];
-      const key = `${e.c0 ? C.format(e.c0) : "-"}|${e.c1 ? C.format(e.c1) : "-"}|${e.flag0}|${e.flag1}`;
-      const v = votes.get(key) || { n: 0, e };
-      v.n++;
-      votes.set(key, v);
+      if (!best || !(best.c0 || best.flag0)) continue;
+      if (best.vote === undefined) best.vote = `${best.c0 ? C.format(best.c0) : "-"}|${best.c1 ? C.format(best.c1) : "-"}|${best.flag0}|${best.flag1}`;
+      const at = keys.indexOf(best.vote);
+      if (at < 0) keys.push(best.vote), picks.push(best), counts.push(1);
+      else counts[at]++;
     }
-    let win = null;
-    for (const v of votes.values()) if (!win || v.n > win.n) win = v;
-    return win && win.n >= 3 ? win.e : null;
+    let win = -1;
+    for (let i = 0; i < counts.length; i++) if (win < 0 || counts[i] > counts[win]) win = i;
+    return win >= 0 && counts[win] >= 3 ? picks[win] : null;
+  }
+
+  function ordered(a, b, state, chains) {
+    let known = state.order.get(a);
+    if (!known) state.order.set(a, (known = new Map()));
+    let v = known.get(b);
+    if (v === undefined) known.set(b, (v = paintsBefore(a, b, state, false, chains)));
+    return v;
   }
 
   // Port of updateImageBackdrop: an icon on an authored (untransformed) surface keeps its pixels.
@@ -569,9 +679,9 @@
     return ratio(Lb, C.luminance(C.neutralize(P, S.strength, S.whitePoint))) < ratio(Lb, C.luminance(P));
   }
 
-  function differenceOverlay(el, cs, ls, bg, C) {
-    if (cs.mixBlendMode !== "difference" || cs.position !== "fixed" || el.children.length || (el.textContent || "").trim()) return false;
-    if (ls.length || (cs.maskImage && cs.maskImage !== "none") || (cs.filter && cs.filter !== "none")) return false;
+  function differenceOverlay(el, cs, ls, bg, C, filter) {
+    if (el.children.length || (el.textContent || "").trim()) return false;
+    if (ls.length || (cs.maskImage && cs.maskImage !== "none") || filter !== "none") return false;
     if (!(bg[3] > 0) || C.luminance(bg) < T_LUM) return false;
     const r = el.getBoundingClientRect();
     const w = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
@@ -581,9 +691,9 @@
 
   const REPLACED = new Set(["IMG", "VIDEO", "CANVAS", "IFRAME", "EMBED", "OBJECT", "INPUT", "SELECT", "TEXTAREA", "svg"]);
 
-  function collectSwatch(el, cs, ls, bg, tag, state) {
-    if (!state.swatches || REPLACED.has(tag) || el.children.length || (el.textContent || "").trim()) return;
-    if (ls.length || bg[3] !== 1 || (cs.maskImage && cs.maskImage !== "none") || (cs.filter && cs.filter !== "none") || (cs.clipPath && cs.clipPath !== "none")) return;
+  function collectSwatch(el, cs, tag, state, filter, bg) {
+    if (REPLACED.has(tag) || el.firstElementChild || (el.textContent || "").trim()) return;
+    if ((cs.maskImage && cs.maskImage !== "none") || filter !== "none" || (cs.clipPath && cs.clipPath !== "none")) return;
     const r = el.getBoundingClientRect();
     const lo = Math.min(r.width, r.height);
     const hi = Math.max(r.width, r.height);
@@ -750,8 +860,19 @@
     return !!(entry && /jpe?g/i.test(entry.contentType || ""));
   }
 
+  const opaque = new WeakMap();
+
   function imageOpaque(img) {
-    if (!knownOpaqueFormat(img.currentSrc || img.src)) return false;
+    const src = img.currentSrc || img.src;
+    const known = opaque.get(img);
+    if (known && known.src === src) return known.value;
+    const value = readOpaque(img, src);
+    if (img.complete) opaque.set(img, { src, value });
+    return value;
+  }
+
+  function readOpaque(img, src) {
+    if (!knownOpaqueFormat(src)) return false;
     try {
       const c = new OffscreenCanvas(8, 8);
       const g = c.getContext("2d", { willReadFrequently: true });
@@ -775,8 +896,12 @@
     return removed;
   }
 
-  function recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, rootOrBody, N, C) {
-    if (cs.visibility === "hidden" || parseFloat(cs.opacity) < 0.2 || clipText) return null;
+  function recordOwnBackdrop(cs, pctx, ctx, ls, bg, paintBg, clipText, rootOrBody, N, C, opacity) {
+    if (cs.visibility === "hidden" || opacity < 0.2 || clipText) return null;
+    if (!ls.length) {
+      if (rootOrBody || !(paintBg[3] >= 0.2)) return null;
+      return { c0: paintBg, c1: bg, flag0: !ctx.filtered };
+    }
     const imageLayers = ls.filter((l) => l.url && (l.size === "contain" || fillsBox(l, false)));
     const svgOrInverted = imageLayers.some((l) => isSvgUrl(l.url));
     const rasterKept = imageLayers.some((l) => !isSvgUrl(l.url));
@@ -809,7 +934,8 @@
     const S = state.settings;
     const decls = {};
     let filtered = ctx.filtered;
-    if (filtered && gradientMean(layers(pcs), C) !== null && gradientMean(layers(pcs), C) < T_LUM) filtered = false;
+    const mean = filtered ? gradientMean(layers(pcs), C) : null;
+    if (mean !== null && mean < T_LUM) filtered = false;
     const N = (c) => C.neutralize(c, S.strength, ctx.b);
     const color = C.parse(pcs.color);
     if (color) {
@@ -825,11 +951,7 @@
     const bg = C.parse(pcs.backgroundColor);
     if (bg && bg[3] > 0) decls["background-color"] = C.format(N(bg));
     if (/gradient\(/.test(pcs.backgroundImage)) decls["background-image"] = C.mapColors(pcs.backgroundImage, N);
-    for (const side of ["top", "right", "bottom", "left"]) {
-      if (pcs.getPropertyValue(`border-${side}-style`) === "none" || !parseFloat(pcs.getPropertyValue(`border-${side}-width`))) continue;
-      const c = C.parse(pcs.getPropertyValue(`border-${side}-color`));
-      if (c && c[3] > 0) decls[`border-${side}-color`] = C.format(N(c));
-    }
+    borderColors(pcs, decls, N, C);
     const shadows = shadowParts(pcs.boxShadow);
     if (shadows.length) {
       decls["box-shadow"] = shadows.map((s) => {
@@ -847,7 +969,6 @@
     const svg = `<svg xmlns='http://www.w3.org/2000/svg'><filter id='n' color-interpolation-filters='sRGB'><feColorMatrix type='matrix' values='${values}'/></filter></svg>`;
     return [
       ":root{color-scheme:dark !important}",
-      "[data-adm-busy],[data-adm-busy] *{transition:none !important}",
       `[data-adm-i="1"]:is(#adm-x,*){filter:invert(1) !important}`,
       `[data-adm-i="2"]:is(#adm-x,*){filter:invert(1) hue-rotate(180deg) !important}`,
       `[data-adm-i="3"]:is(#adm-x,*){filter:url("data:image/svg+xml,${encodeURIComponent(svg)}#n") !important}`,
@@ -909,6 +1030,6 @@
     return replaced ? out.join(", ") : null;
   }
 
-  root.ADMPolicy = { finishText, computeImageGrids, imageVetoed, finishSwatches, rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
+  root.ADMPolicy = { finishText, computeImageGrids, imageVetoed, imageJob, sweep, finishSwatches, rootContext, makeState, adjustElement, adjustPseudo, baseCss, imageMode, spriteRect, replaceBackgroundUrl, splitTop, layers, fillsBox, domainMatches, quirkSelectors, QUIRKS };
   if (typeof module !== "undefined") module.exports = root.ADMPolicy;
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -62,9 +62,9 @@ flowchart TD
 
 Safari places its colour filter on the root element and lets it inherit. Each element can drop it
 for its subtree, or put it back. Every element is processed from its authored computed style
-(the extension's own sheet is switched off while reading). The results become rules in one
-extension-owned stylesheet, keyed by `data-adm` attributes, and that sheet is also injected into
-shadow roots.
+(the overrides are switched off while reading, with transitions frozen so nothing animates). The
+results become rules in an extension-owned stylesheet per document and shadow root. Each rule has
+its own `data-adm-N` attribute name, so the style system looks a rule up instead of testing them all.
 
 ```mermaid
 flowchart TD
@@ -148,10 +148,8 @@ The scores differ because the dashboard data is live.
 
 ## Install
 
-1. Open `about:debugging#/runtime/this-firefox`.
-2. Click **Load Temporary Add-on…** and pick `manifest.json`.
-
-For a permanent install, sign it through AMO, or use Developer Edition / Nightly with `xpinstall.signatures.required` off.
+Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…** and pick `manifest.json`. For a permanent
+install, sign it through AMO, or use Developer Edition / Nightly with `xpinstall.signatures.required` off.
 
 ## Settings (toolbar popup)
 
@@ -167,14 +165,14 @@ and white point (Safari: 0.88, 0.12); logo/icon adaptation and text-contrast cor
 | `src/policy.js` | Per-element decisions (which colours change, and how) |
 | `src/classify.js` | Image classifier and inversion matrices |
 | `src/images.js` | Pixel reads from loaded images, sprite and SVG replacements |
-| `src/content.js` | Engine: activation, element pass, stylesheet, shadow roots, observer |
+| `src/pseudo.js` | Finds the elements whose `::before`/`::after` have content, from the page's stylesheets |
+| `src/content.js` | Engine: activation, pass scheduling, stylesheet, shadow roots, observer |
 | `src/background.js` | Settings, settings snippet, verdict relay to subframes |
 | `popup/` | Toolbar settings UI |
 
 ## Tests
 
-Unit tests: `node --test test/`. `test/fixtures/` has light, already-dark, `color-scheme: light dark`, image-grid and difference-overlay
-pages, plus a 3,000-element animated page for timing. Serve them over HTTP and open them with the extension:
+Unit tests: `node --test test/`. `test/fixtures/` has the pages for manual checks and a 4,000-element animated page for timing; serve them over HTTP:
 
 ```sh
 uv run python -m http.server 8000 -d test/fixtures   # then http://localhost:8000/light.html
@@ -185,6 +183,9 @@ uv run python -m http.server 8000 -d test/fixtures   # then http://localhost:800
 - Safari transforms colours at paint time. Here computed styles are overridden, so `getComputedStyle`
   shows adapted colours; reading authored values costs ~14 ms per read (sheet toggle), so no shim.
 - Colour changes that come only from `:hover`/`:focus` rules are not adapted until the DOM changes.
+- Passes are budgeted (about a tenth of the main thread once loaded); pure move/fade style changes wait for the animation to settle.
+- Pseudo-elements are located through the page's stylesheets; a sampled audit reads every element again if CSS the page
+  cannot see (another extension's) adds one.
 - Text backdrops follow CSS painting order (stacking contexts, z-index, floats), approximated per element.
 - SVG `<img>` and SVG backgrounds are rasterised at display resolution and neutralized per pixel;
   Safari restyles the SVG document itself. The "more than 3 hues" test runs on pixels.
