@@ -1,4 +1,4 @@
-ffdark
+ffdarkly
 
 This project is released under the Unlicense (see LICENSE), with one exception:
 src/color.js contains a JavaScript port of WebCore::Style::AppleInvertLightness

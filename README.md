@@ -1,4 +1,4 @@
-# ffdark
+# ffdarkly
 
 A Firefox port of Safari's [Adaptive Dark Mode](https://webkit.org/blog/18541/introducing-adaptive-dark-mode/)
 (Safari 27.3 beta). Light pages are adapted to dark. Pages that already support dark mode, or opt out

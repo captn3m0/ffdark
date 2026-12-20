@@ -1,4 +1,4 @@
-NAME := ffdark
+NAME := ffdarkly
 VERSION := $(shell sed -n 's/.*"version": "\(.*\)".*/\1/p' manifest.json)
 OUT := dist/$(NAME)-$(VERSION).zip
 FILES := manifest.json LICENSE NOTICE icons popup src

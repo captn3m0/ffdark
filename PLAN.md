@@ -1,4 +1,4 @@
-# ffdark plan: closing the remaining approximations
+# ffdarkly plan: closing the remaining approximations
 
 Status of the follow-up work after the initial port. Each item lists what was measured and what changed.
 
@@ -54,7 +54,7 @@ Status of the follow-up work after the initial port. Each item lists what was me
 - Pseudo-element text: done. Quoted `::before`/`::after` content is contrast-corrected against its
   own background or the element's backdrop.
 - `file://` pages: documented. A minimal extension with `<all_urls>` and `file:///*` permissions
-  was not injected into `file://` pages either, so this is Firefox's behaviour, not ffdark's.
+  was not injected into `file://` pages either, so this is Firefox's behaviour, not ffdarkly's.
 - `getComputedStyle` privacy: documented, not shipped. Returning authored values needs the
   override sheets switched off around each read, measured at ~14 ms per read on a 4,000-element page.
 
